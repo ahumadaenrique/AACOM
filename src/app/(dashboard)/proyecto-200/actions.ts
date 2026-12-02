@@ -434,6 +434,23 @@ export interface BulkImportRowInput {
   notes?: string;
 }
 
+const TEMPLATE_SAMPLE_SIGNATURES = new Set([
+  "alejandro morales mendez|5512345678",
+  "dra mariana gomez torres|5587654321",
+  "lic roberto villarreal soto|8112349876",
+]);
+
+function isTemplateSampleRow(fullName: string, cleanPhone: string): boolean {
+  const normName = fullName
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return TEMPLATE_SAMPLE_SIGNATURES.has(`${normName}|${cleanPhone}`);
+}
+
 export async function bulkImportProject200Contacts(
   rows: BulkImportRowInput[],
   options?: { applySmartDefaults?: boolean }
@@ -465,6 +482,7 @@ export async function bulkImportProject200Contacts(
     let skippedDuplicates = 0;
     let autoCompletedCount = 0;
     let ignoredEmptyRows = 0;
+    let ignoredTemplateSampleRows = 0;
 
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i];
@@ -481,6 +499,12 @@ export async function bulkImportProject200Contacts(
       // Ignorar silenciosamente filas completamente en blanco al final de hojas Excel
       if (!fullName && !rawPhoneStr && !relationship && estimatedSalary <= 0) {
         ignoredEmptyRows++;
+        continue;
+      }
+
+      // Omitir automáticamente las filas ficticias de muestra de la plantilla oficial Excel
+      if (isTemplateSampleRow(fullName, cleanPhone)) {
+        ignoredTemplateSampleRows++;
         continue;
       }
 
@@ -643,10 +667,14 @@ export async function bulkImportProject200Contacts(
       autoCompletedCount > 0
         ? ` (Se auto-completaron datos secundarios en ${autoCompletedCount} contactos para no detener tu carga).`
         : "";
+    const templateSamplesNote =
+      ignoredTemplateSampleRows > 0
+        ? ` (Se omitieron automáticamente ${ignoredTemplateSampleRows} filas de ejemplo de la plantilla).`
+        : "";
 
     const message = hasReached200
-      ? `¡Excelente! Se importaron ${validToCreate.length} contactos válidos (${excludedRows.length} filas excluidas).${autoCompletedNote} Ya cuentas con ${totalAfter} contactos y cumpliste la meta de 200.`
-      : `Se importaron ${validToCreate.length} contactos válidos y se excluyeron ${excludedRows.length} filas.${autoCompletedNote} Actualmente tienes ${totalAfter} contactos; aún te faltan ${missingFor200} contactos válidos para llegar a los 200 requeridos.`;
+      ? `¡Excelente! Se importaron ${validToCreate.length} contactos válidos (${excludedRows.length} filas excluidas).${autoCompletedNote}${templateSamplesNote} Ya cuentas con ${totalAfter} contactos y cumpliste la meta de 200.`
+      : `Se importaron ${validToCreate.length} contactos válidos y se excluyeron ${excludedRows.length} filas.${autoCompletedNote}${templateSamplesNote} Actualmente tienes ${totalAfter} contactos; aún te faltan ${missingFor200} contactos válidos para llegar a los 200 requeridos.`;
 
     revalidatePath("/proyecto-200");
     return {
@@ -657,6 +685,7 @@ export async function bulkImportProject200Contacts(
       skippedDuplicates,
       autoCompletedCount,
       ignoredEmptyRows,
+      ignoredTemplateSampleRows,
       totalContacts: totalAfter,
       totalValidContactsInDb: totalAfter,
       missingFor200,

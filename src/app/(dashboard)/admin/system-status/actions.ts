@@ -77,18 +77,35 @@ export async function checkAllSystemsStatus() {
         // 4. Banxico (UDI)
         try {
             const token = process.env.BANXICO_TOKEN;
-            const res = await fetch("https://www.banxico.org.mx/SieAPIRest/service/v1/series/SP68257/datos/oportuno", {
+            const todayCdmx = new Date().toLocaleDateString("en-CA", { timeZone: "America/Mexico_City" });
+            const lookbackDate = new Date(`${todayCdmx}T12:00:00Z`);
+            lookbackDate.setUTCDate(lookbackDate.getUTCDate() - 3);
+            const startCdmx = lookbackDate.toISOString().slice(0, 10);
+
+            const res = await fetch(`https://www.banxico.org.mx/SieAPIRest/service/v1/series/SP68257/datos/${startCdmx}/${todayCdmx}`, {
                 headers: { "Bmx-Token": token || "" },
                 cache: 'no-store'
             });
             if (res.ok) {
                 const data = await res.json();
-                const udiValue = data.bmx.series[0].datos[0].dato;
+                const datos: Array<{ fecha?: string; dato?: string }> = data.bmx?.series?.[0]?.datos || [];
+                const validEntries = datos.filter((d) => {
+                    const m = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(String(d?.fecha || "").trim());
+                    if (!m) return false;
+                    const ymd = `${m[3]}-${m[2]}-${m[1]}`;
+                    return ymd <= todayCdmx && Number.isFinite(parseFloat(String(d?.dato ?? "")));
+                });
+                const latest = validEntries.sort((a, b) => {
+                    const toYmd = (f?: string) => String(f || "").split("/").reverse().join("-");
+                    return toYmd(a.fecha).localeCompare(toYmd(b.fecha));
+                })[validEntries.length - 1] || datos[datos.length - 1];
+                const udiValue = latest?.dato || "N/D";
+                const udiFecha = latest?.fecha || todayCdmx;
                 results.push({
                     id: 'banxico',
                     name: 'Banxico (UDI)',
                     status: 'ok',
-                    message: `API Respondiendo. Última UDI: ${udiValue}`,
+                    message: `API Respondiendo. UDI de hoy (${udiFecha}): ${udiValue}`,
                     link: 'https://www.banxico.org.mx/SieAPIRest/rutinas/admin/login.html'
                 });
             } else {
