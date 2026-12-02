@@ -19,6 +19,7 @@ import {
 } from "@/components/ui/select";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Switch } from "@/components/ui/switch";
 import {
   Dialog,
   DialogContent,
@@ -41,6 +42,12 @@ import ClientFormDialog from "./[id]/ClientFormDialog";
 
 type ClientWithPolicies = any;
 
+const isTipsOrigin = (c: any) =>
+  String(c.notes || "").toUpperCase().includes("TIPS");
+
+const isUnpoliciedTipsProspect = (c: any) =>
+  isTipsOrigin(c) && (c.policies?.length || 0) === 0;
+
 export default function ClientListTable({
   clients,
   isAdmin = false,
@@ -50,26 +57,34 @@ export default function ClientListTable({
 }) {
   const [search, setSearch] = useState("");
   const [sortBy, setSortBy] = useState("name");
-  const [originFilter, setOriginFilter] = useState<"ALL" | "TIPS">("ALL");
+  const [showTipsProspects, setShowTipsProspects] = useState(false);
+  const [onlyTips, setOnlyTips] = useState(false);
   const [clientToArchive, setClientToArchive] = useState<any | null>(null);
   const [isArchiving, setIsArchiving] = useState(false);
 
   const router = useRouter();
   const { toast } = useToast();
 
-  const tipsCount = useMemo(
-    () =>
-      clients.filter((c: any) =>
-        String(c.notes || "").toUpperCase().includes("TIPS")
-      ).length,
+  const tipsProspectsCount = useMemo(
+    () => clients.filter(isUnpoliciedTipsProspect).length,
+    [clients]
+  );
+
+  const allTipsCount = useMemo(
+    () => clients.filter(isTipsOrigin).length,
     [clients]
   );
 
   const sortedAndFiltered = useMemo(() => {
     const term = search.toLowerCase().trim();
     const result = clients.filter((c: any) => {
-      const isTips = String(c.notes || "").toUpperCase().includes("TIPS");
-      if (originFilter === "TIPS" && !isTips) return false;
+      const isTips = isTipsOrigin(c);
+      const isTipsProspect = isUnpoliciedTipsProspect(c);
+      if (onlyTips) {
+        if (!isTips) return false;
+      } else if (!showTipsProspects && isTipsProspect) {
+        return false;
+      }
       if (!term) return true;
       return (
         c.name.toLowerCase().includes(term) ||
@@ -134,7 +149,7 @@ export default function ClientListTable({
     });
 
     return withClosestRenewal;
-  }, [clients, search, sortBy, originFilter]);
+  }, [clients, search, sortBy, showTipsProspects, onlyTips]);
 
   const handleArchiveClient = async () => {
     if (!clientToArchive) return;
@@ -171,26 +186,40 @@ export default function ClientListTable({
               onChange={(e) => setSearch(e.target.value)}
             />
           </div>
-          <div className="inline-flex rounded-lg border p-1 bg-muted/30">
-            <Button
-              type="button"
-              size="sm"
-              variant={originFilter === "ALL" ? "default" : "ghost"}
-              onClick={() => setOriginFilter("ALL")}
-              className="h-7 text-xs px-2.5"
+          <div className="inline-flex items-center gap-2 rounded-lg border px-2.5 py-1 bg-muted/30">
+            <Switch
+              id="toggle-tips-prospects"
+              checked={showTipsProspects}
+              onCheckedChange={(checked) => {
+                setShowTipsProspects(checked);
+                if (!checked) setOnlyTips(false);
+              }}
+            />
+            <label
+              htmlFor="toggle-tips-prospects"
+              className="text-xs font-medium cursor-pointer select-none whitespace-nowrap"
             >
-              Todos ({clients.length})
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant={originFilter === "TIPS" ? "default" : "ghost"}
-              onClick={() => setOriginFilter("TIPS")}
-              className="h-7 text-xs px-2.5"
-            >
-              🎯 Prospectos TIPS ({tipsCount})
-            </Button>
+              Mostrar Prospectos TIPS ({tipsProspectsCount})
+            </label>
           </div>
+          {allTipsCount > 0 && (
+            <Button
+              type="button"
+              size="sm"
+              variant={onlyTips ? "default" : "outline"}
+              onClick={() => {
+                if (onlyTips) {
+                  setOnlyTips(false);
+                } else {
+                  setOnlyTips(true);
+                  setShowTipsProspects(true);
+                }
+              }}
+              className="h-8 text-xs px-2.5 whitespace-nowrap"
+            >
+              🎯 Solo TIPS ({allTipsCount})
+            </Button>
+          )}
         </div>
         <div className="w-full md:w-64">
           <Select value={sortBy} onValueChange={setSortBy}>
@@ -205,6 +234,21 @@ export default function ClientListTable({
             </SelectContent>
           </Select>
         </div>
+      </div>
+
+      <div className="text-xs text-muted-foreground flex flex-wrap items-center gap-x-2 gap-y-1">
+        <span>
+          Mostrando <strong className="text-foreground">{sortedAndFiltered.length}</strong>{" "}
+          {sortedAndFiltered.length === 1 ? "cliente" : "clientes"}
+        </span>
+        {!showTipsProspects && !onlyTips && tipsProspectsCount > 0 && (
+          <span>
+            • {tipsProspectsCount}{" "}
+            {tipsProspectsCount === 1
+              ? "prospecto TIPS sin póliza oculto"
+              : "prospectos TIPS sin póliza ocultos"}
+          </span>
+        )}
       </div>
 
       <div className="overflow-auto max-h-[600px] border rounded-md">

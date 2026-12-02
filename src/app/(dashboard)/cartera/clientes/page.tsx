@@ -42,6 +42,10 @@ export default async function DirectorioClientes() {
     orderBy: { name: "asc" },
   });
 
+  const realClientsCount = clients.filter(
+    (c) => !(String(c.notes || "").toUpperCase().includes("TIPS") && c.policies.length === 0)
+  ).length;
+
   return (
     <div className="flex flex-col gap-6 p-4 md:p-8 max-w-6xl mx-auto">
       <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
@@ -67,7 +71,7 @@ export default async function DirectorioClientes() {
 
       <Card>
         <CardHeader>
-          <CardTitle>Clientes Activos ({clients.length})</CardTitle>
+          <CardTitle>Clientes Activos ({realClientsCount})</CardTitle>
           <CardDescription>
             Lista de clientes dados de alta manualmente o mediante la importación de tu Layout.
           </CardDescription>
