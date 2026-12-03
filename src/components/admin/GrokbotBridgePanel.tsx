@@ -74,13 +74,58 @@ function formatMoneyExact(val: number) {
   }).format(val || 0);
 }
 
+type BridgeFeedback = {
+  type: "success" | "error" | "warning";
+  text: string;
+};
+
+function BridgeFeedbackBanner({
+  feedback,
+  onClose,
+  compact = false,
+}: {
+  feedback: BridgeFeedback | null;
+  onClose: () => void;
+  compact?: boolean;
+}) {
+  if (!feedback) return null;
+  const tone =
+    feedback.type === "success"
+      ? "bg-emerald-50 border-emerald-200 text-emerald-900 dark:bg-emerald-950/40 dark:border-emerald-800 dark:text-emerald-200"
+      : feedback.type === "warning"
+      ? "bg-amber-50 border-amber-300 text-amber-900 dark:bg-amber-950/40 dark:border-amber-800 dark:text-amber-200"
+      : "bg-red-50 border-red-200 text-red-900 dark:bg-red-950/40 dark:border-red-800 dark:text-red-200";
+  return (
+    <div
+      className={`${compact ? "mx-4 my-3 p-3 rounded-lg" : "p-3.5 rounded-xl"} border flex items-center justify-between gap-3 text-xs font-semibold ${tone}`}
+    >
+      <div className="flex items-center gap-2">
+        {feedback.type === "success" ? (
+          <CheckCircle2 className="h-4 w-4 shrink-0" />
+        ) : (
+          <AlertTriangle className="h-4 w-4 shrink-0" />
+        )}
+        <span>{feedback.text}</span>
+      </div>
+      <button
+        type="button"
+        onClick={onClose}
+        className="text-xs underline opacity-75 hover:opacity-100 shrink-0"
+      >
+        Ocultar
+      </button>
+    </div>
+  );
+}
+
 export default function GrokbotBridgePanel({ onDataMutated }: GrokbotBridgePanelProps) {
   const [loading, setLoading] = useState(true);
   const [dashboard, setDashboard] = useState<any>(null);
-  const [feedback, setFeedback] = useState<{
-    type: "success" | "error";
-    text: string;
-  } | null>(null);
+  const [feedback, setFeedback] = useState<BridgeFeedback | null>(null);
+  const [mappingFeedback, setMappingFeedback] = useState<BridgeFeedback | null>(null);
+  const [quarantineFeedback, setQuarantineFeedback] = useState<BridgeFeedback | null>(null);
+  const [savingMapId, setSavingMapId] = useState<string | null>(null);
+  const [resolvingItemId, setResolvingItemId] = useState<string | null>(null);
   const [isPending, startTransition] = useTransition();
 
   // API Key Reveal Modal
@@ -206,51 +251,104 @@ export default function GrokbotBridgePanel({ onDataMutated }: GrokbotBridgePanel
 
   const handleSaveAgentMap = (mapRow: any, applyPending: boolean) => {
     const selectedUserId = draftUserByMapId[mapRow.id] || null;
+    setSavingMapId(mapRow.id);
     startTransition(async () => {
-      const res = await saveGrokbotAgentMapping({
-        insurerKey: mapRow.insurerKey,
-        externalAgentCode: mapRow.externalAgentCode,
-        externalAgentName: mapRow.externalAgentName,
-        userId: selectedUserId,
-        applyPending,
-      });
-      if (res.success) {
-        setFeedback({
-          type: "success",
-          text:
-            applyPending && (res.appliedPendingCount || 0) > 0
-              ? `Clave ${mapRow.externalAgentCode} guardada y ${res.appliedPendingCount} registro(s) de cuarentena aplicados automáticamente.`
-              : `Mapeo para clave ${mapRow.externalAgentCode} guardado.`,
+      try {
+        const res = await saveGrokbotAgentMapping({
+          insurerKey: mapRow.insurerKey,
+          externalAgentCode: mapRow.externalAgentCode,
+          externalAgentName: mapRow.externalAgentName,
+          userId: selectedUserId,
+          applyPending,
         });
-        await loadDashboard();
-        if ((res.appliedPendingCount || 0) > 0) onDataMutated?.();
-      } else {
-        setFeedback({ type: "error", text: res.message || "Error al guardar mapeo" });
+        if (res.success) {
+          let nextFb: BridgeFeedback;
+          if (res.warningMessage) {
+            const appliedNote =
+              (res.appliedPendingCount || 0) > 0
+                ? `Se aplicaron ${res.appliedPendingCount} registro(s), pero `
+                : `Clave ${mapRow.externalAgentCode} guardada. `;
+            nextFb = {
+              type: "warning",
+              text: `${appliedNote}${res.warningMessage}`,
+            };
+          } else {
+            nextFb = {
+              type: "success",
+              text:
+                applyPending && (res.appliedPendingCount || 0) > 0
+                  ? `Clave ${mapRow.externalAgentCode} guardada y ${res.appliedPendingCount} registro(s) de cuarentena aplicados automáticamente.`
+                  : `Mapeo para clave ${mapRow.externalAgentCode} guardado.`,
+            };
+          }
+          setFeedback(nextFb);
+          setMappingFeedback(nextFb);
+          await loadDashboard();
+          if ((res.appliedPendingCount || 0) > 0) onDataMutated?.();
+        } else {
+          const errFb: BridgeFeedback = {
+            type: "error",
+            text: res.message || "Error al guardar mapeo",
+          };
+          setFeedback(errFb);
+          setMappingFeedback(errFb);
+        }
+      } catch (err: any) {
+        const errFb: BridgeFeedback = {
+          type: "error",
+          text: err?.message || "Error de red al guardar el mapeo.",
+        };
+        setFeedback(errFb);
+        setMappingFeedback(errFb);
+      } finally {
+        setSavingMapId(null);
       }
     });
   };
 
-  const handleResolveQuarantine = (itemId: string, action: "APPROVE" | "IGNORE") => {
-    if (
-      action === "APPROVE" &&
-      !confirm("¿Aprobar y aplicar este registro en Mi Cartera e Historial?")
-    ) {
-      return;
+  const handleResolveQuarantine = (item: any, action: "APPROVE" | "IGNORE") => {
+    if (action === "APPROVE") {
+      const confirmMsg =
+        item.quarantineReason === "ARCHIVED_OR_DELETED_POLICY"
+          ? "Esta póliza está archivada o eliminada en Mi Cartera. ¿Reactivar la póliza y aplicar este recibo en Mi Cartera y Resultados?"
+          : "¿Aprobar y aplicar este registro en Mi Cartera y Resultados?";
+      if (!confirm(confirmMsg)) {
+        return;
+      }
     }
+    setResolvingItemId(item.id);
     startTransition(async () => {
-      const res = await resolveQuarantinedItemAction({ itemId, action });
-      if (res.success) {
-        setFeedback({
-          type: "success",
-          text:
-            action === "APPROVE"
-              ? "Registro aprobado y aplicado (con respaldo completo de rollback)."
-              : "Registro marcado como ignorado.",
-        });
-        await loadDashboard();
-        if (action === "APPROVE") onDataMutated?.();
-      } else {
-        setFeedback({ type: "error", text: res.message || "No se pudo resolver registro" });
+      try {
+        const res = await resolveQuarantinedItemAction({ itemId: item.id, action });
+        if (res.success) {
+          const okFb: BridgeFeedback = {
+            type: "success",
+            text:
+              action === "APPROVE"
+                ? "Registro aprobado y aplicado en Mi Cartera y Resultados (con respaldo de rollback)."
+                : "Registro marcado como ignorado.",
+          };
+          setFeedback(okFb);
+          setQuarantineFeedback(okFb);
+          await loadDashboard();
+          if (action === "APPROVE") onDataMutated?.();
+        } else {
+          const errFb: BridgeFeedback = {
+            type: "error",
+            text: res.message || "No se pudo resolver registro",
+          };
+          setFeedback(errFb);
+          setQuarantineFeedback(errFb);
+        }
+      } catch (err: any) {
+        const errFb: BridgeFeedback = {
+          type: "error",
+          text: err?.message || "Error de conexión al resolver el registro.",
+        };
+        setFeedback(errFb);
+        setQuarantineFeedback(errFb);
+      } finally {
+        setResolvingItemId(null);
       }
     });
   };
@@ -406,30 +504,7 @@ export default function GrokbotBridgePanel({ onDataMutated }: GrokbotBridgePanel
 
   return (
     <div className="space-y-6">
-      {feedback && (
-        <div
-          className={`p-3.5 rounded-xl border flex items-center justify-between gap-3 text-xs font-semibold ${
-            feedback.type === "success"
-              ? "bg-emerald-50 border-emerald-200 text-emerald-900 dark:bg-emerald-950/40 dark:border-emerald-800 dark:text-emerald-200"
-              : "bg-red-50 border-red-200 text-red-900 dark:bg-red-950/40 dark:border-red-800 dark:text-red-200"
-          }`}
-        >
-          <div className="flex items-center gap-2">
-            {feedback.type === "success" ? (
-              <CheckCircle2 className="h-4 w-4 shrink-0" />
-            ) : (
-              <AlertTriangle className="h-4 w-4 shrink-0" />
-            )}
-            <span>{feedback.text}</span>
-          </div>
-          <button
-            onClick={() => setFeedback(null)}
-            className="text-xs underline opacity-75 hover:opacity-100"
-          >
-            Ocultar
-          </button>
-        </div>
-      )}
+      <BridgeFeedbackBanner feedback={feedback} onClose={() => setFeedback(null)} />
 
       {/* 1. CABECERA SEGURIDAD, KILL-SWITCH Y CREDENCIALES */}
       <Card className="border-2 border-indigo-200 dark:border-indigo-900/60 bg-white dark:bg-zinc-950 shadow-sm">
@@ -719,6 +794,11 @@ export default function GrokbotBridgePanel({ onDataMutated }: GrokbotBridgePanel
           </div>
         </CardHeader>
         <CardContent className="p-0">
+          <BridgeFeedbackBanner
+            feedback={mappingFeedback}
+            onClose={() => setMappingFeedback(null)}
+            compact
+          />
           {agentMaps.length === 0 ? (
             <div className="p-6 text-center text-xs text-slate-500">
               Aún no se han recibido lotes con claves externas. Cuando Grokbot envíe el primer reporte
@@ -811,7 +891,11 @@ export default function GrokbotBridgePanel({ onDataMutated }: GrokbotBridgePanel
                             }`}
                           >
                             <Check className="h-3 w-3 mr-1" />
-                            {m.pendingCount > 0 ? "Guardar y Aplicar" : "Guardar"}
+                            {savingMapId === m.id
+                              ? "Aplicando..."
+                              : m.pendingCount > 0
+                              ? "Guardar y Aplicar"
+                              : "Guardar"}
                           </Button>
                         </td>
                       </tr>
@@ -858,6 +942,11 @@ export default function GrokbotBridgePanel({ onDataMutated }: GrokbotBridgePanel
         </CardHeader>
 
         <CardContent className="p-0">
+          <BridgeFeedbackBanner
+            feedback={quarantineFeedback}
+            onClose={() => setQuarantineFeedback(null)}
+            compact
+          />
           {listView === "quarantine" ? (
             quarantinedItems.length === 0 ? (
               <div className="p-8 text-center text-xs text-slate-500 flex flex-col items-center gap-2">
@@ -908,16 +997,16 @@ export default function GrokbotBridgePanel({ onDataMutated }: GrokbotBridgePanel
                               size="sm"
                               variant="outline"
                               disabled={isPending}
-                              onClick={() => handleResolveQuarantine(q.id, "APPROVE")}
+                              onClick={() => handleResolveQuarantine(q, "APPROVE")}
                               className="h-7 px-2 text-[11px] font-bold border-emerald-300 text-emerald-700"
                             >
-                              Aprobar
+                              {resolvingItemId === q.id ? "Aplicando..." : "Aprobar"}
                             </Button>
                             <Button
                               size="sm"
                               variant="ghost"
                               disabled={isPending}
-                              onClick={() => handleResolveQuarantine(q.id, "IGNORE")}
+                              onClick={() => handleResolveQuarantine(q, "IGNORE")}
                               className="h-7 px-2 text-[11px] text-slate-500 hover:text-rose-600"
                             >
                               Ignorar

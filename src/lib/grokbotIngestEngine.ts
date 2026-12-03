@@ -31,10 +31,19 @@ export type ItemType = "INSIGNIA_RECEIPT" | "LATINO_EMISSION" | "LATINO_RECEIPT"
 export interface RollbackLedger {
   originalExternalKey: string;
   createdClientId?: string | null;
-  updatedClientSnapshot?: { id: string; name: string } | null;
+  updatedClientSnapshot?: {
+    id: string;
+    name: string;
+    isArchived?: boolean;
+    deletedAt?: string | null;
+  } | null;
   createdPolicyId?: string | null;
   updatedPolicySnapshot?: {
     id: string;
+    agencyId?: string | null;
+    isArchived?: boolean;
+    deletedAt?: string | null;
+    status?: string;
     annualPremium: number | null;
     paymentMethod: string | null;
     contractor: string | null;
@@ -1299,8 +1308,16 @@ async function applyNormalizedItemToDatabase(params: {
   appliedDateStr: string;
   insurerCompaniesByKey: Map<string, { id: string; name: string }>;
   allowNegativeOverride?: boolean;
+  allowArchivedPolicyRestore?: boolean;
 }): Promise<{ applied: true; ledger: RollbackLedger } | { applied: false; quarantineReason: string }> {
-  const { agencyId, item, appliedDateStr, insurerCompaniesByKey, allowNegativeOverride } = params;
+  const {
+    agencyId,
+    item,
+    appliedDateStr,
+    insurerCompaniesByKey,
+    allowNegativeOverride,
+    allowArchivedPolicyRestore,
+  } = params;
 
   if (item.quarantineReason && !allowNegativeOverride) {
     return { applied: false, quarantineReason: item.quarantineReason };
@@ -1365,14 +1382,24 @@ async function applyNormalizedItemToDatabase(params: {
         where: { policyNumber: item.policyNumber },
         include: {
           client: true,
+          user: { select: { agencyId: true } },
           receipts: { orderBy: [{ policyYear: "asc" }, { receiptNumber: "asc" }] },
         },
       });
 
-      if (existingPolicy && existingPolicy.agencyId !== agencyId) {
+      const belongsToAgency =
+        !existingPolicy ||
+        existingPolicy.agencyId === agencyId ||
+        (existingPolicy.agencyId === null && existingPolicy.user?.agencyId === agencyId);
+
+      if (existingPolicy && !belongsToAgency) {
         return { applied: false as const, quarantineReason: "CROSS_TENANT_POLICY_COLLISION" };
       }
-      if (existingPolicy && (existingPolicy.deletedAt !== null || existingPolicy.isArchived)) {
+      if (
+        existingPolicy &&
+        (existingPolicy.deletedAt !== null || existingPolicy.isArchived) &&
+        !allowArchivedPolicyRestore
+      ) {
         return { applied: false as const, quarantineReason: "ARCHIVED_OR_DELETED_POLICY" };
       }
 
@@ -1476,6 +1503,7 @@ async function applyNormalizedItemToDatabase(params: {
           where: { id: createdPol.id },
           include: {
             client: true,
+            user: { select: { agencyId: true } },
             receipts: { orderBy: [{ policyYear: "asc" }, { receiptNumber: "asc" }] },
           },
         });
@@ -1483,6 +1511,44 @@ async function applyNormalizedItemToDatabase(params: {
         // 2. ENRIQUECIMIENTO NO DESTRUCTIVO DE PÓLIZA EXISTENTE
         const policyPatch: any = {};
         let shouldSnapshotPolicy = false;
+
+        if (policyRecord.agencyId === null && policyRecord.user?.agencyId === agencyId) {
+          policyPatch.agencyId = agencyId;
+          shouldSnapshotPolicy = true;
+        }
+
+        if (
+          allowArchivedPolicyRestore &&
+          (policyRecord.deletedAt !== null || policyRecord.isArchived)
+        ) {
+          policyPatch.isArchived = false;
+          policyPatch.deletedAt = null;
+          shouldSnapshotPolicy = true;
+          if (
+            !policyRecord.status ||
+            policyRecord.status === "CANCELADA" ||
+            policyRecord.status === "ARCHIVADA"
+          ) {
+            policyPatch.status = "VIGENTE";
+          }
+          if (
+            policyRecord.client &&
+            (policyRecord.client.isArchived || policyRecord.client.deletedAt !== null)
+          ) {
+            ledger.updatedClientSnapshot = {
+              id: policyRecord.client.id,
+              name: policyRecord.client.name,
+              isArchived: policyRecord.client.isArchived,
+              deletedAt: policyRecord.client.deletedAt
+                ? policyRecord.client.deletedAt.toISOString()
+                : null,
+            };
+            await tx.client.update({
+              where: { id: policyRecord.client.id },
+              data: { isArchived: false, deletedAt: null },
+            });
+          }
+        }
 
         // Nunca sobrescribir contratante real existente con genérico; sí mejorar genérico con real
         if (
@@ -1495,10 +1561,12 @@ async function applyNormalizedItemToDatabase(params: {
             policyRecord.client &&
             policyRecord.client.name.startsWith("Contratante Póliza ")
           ) {
-            ledger.updatedClientSnapshot = {
-              id: policyRecord.client.id,
-              name: policyRecord.client.name,
-            };
+            if (!ledger.updatedClientSnapshot) {
+              ledger.updatedClientSnapshot = {
+                id: policyRecord.client.id,
+                name: policyRecord.client.name,
+              };
+            }
             await tx.client.update({
               where: { id: policyRecord.client.id },
               data: { name: item.clientName },
@@ -1627,6 +1695,10 @@ async function applyNormalizedItemToDatabase(params: {
         if (shouldSnapshotPolicy) {
           ledger.updatedPolicySnapshot = {
             id: policyRecord.id,
+            agencyId: policyRecord.agencyId,
+            isArchived: policyRecord.isArchived,
+            deletedAt: policyRecord.deletedAt ? policyRecord.deletedAt.toISOString() : null,
+            status: policyRecord.status,
             annualPremium: policyRecord.annualPremium,
             paymentMethod: policyRecord.paymentMethod,
             contractor: policyRecord.contractor,
@@ -1651,6 +1723,7 @@ async function applyNormalizedItemToDatabase(params: {
           where: { id: policyRecord.id },
           include: {
             client: true,
+            user: { select: { agencyId: true } },
             receipts: { orderBy: [{ policyYear: "asc" }, { receiptNumber: "asc" }] },
           },
         });
@@ -2220,6 +2293,7 @@ export async function applyQuarantinedItems(params: {
   insurerKey?: InsurerKey;
   externalAgentCode?: string;
   forceApproveAnomalies?: boolean;
+  allowArchivedPolicyRestore?: boolean;
 }) {
   const agency = await resolveLockedAacomAgency();
   const appliedDateStr = getCdmxTodayYmd();
@@ -2247,7 +2321,7 @@ export async function applyQuarantinedItems(params: {
   });
 
   if (pendingItems.length === 0) {
-    return { appliedCount: 0, remainingQuarantined: 0 };
+    return { appliedCount: 0, remainingQuarantined: 0, remainingReasons: {} as Record<string, number> };
   }
 
   const maps = await prisma.grokbotAgentMap.findMany({
@@ -2268,6 +2342,10 @@ export async function applyQuarantinedItems(params: {
 
   let appliedCount = 0;
   let remainingQuarantined = 0;
+  const remainingReasons: Record<string, number> = {};
+  const addRemainingReason = (reason: string) => {
+    remainingReasons[reason] = (remainingReasons[reason] || 0) + 1;
+  };
   const touchedBatchIds = new Set<string>();
 
   for (const row of pendingItems) {
@@ -2275,6 +2353,7 @@ export async function applyQuarantinedItems(params: {
     const norm: NormalizedGrokbotItem | undefined = rawJson?.normalized;
     if (!norm) {
       remainingQuarantined += 1;
+      addRemainingReason("MISSING_NORMALIZED_PAYLOAD");
       continue;
     }
 
@@ -2290,6 +2369,7 @@ export async function applyQuarantinedItems(params: {
 
     if (isAnomaly && !params.forceApproveAnomalies) {
       remainingQuarantined += 1;
+      addRemainingReason(norm.quarantineReason || "ANOMALY");
       continue;
     }
 
@@ -2299,6 +2379,7 @@ export async function applyQuarantinedItems(params: {
       appliedDateStr,
       insurerCompaniesByKey,
       allowNegativeOverride: Boolean(params.forceApproveAnomalies),
+      allowArchivedPolicyRestore: Boolean(params.allowArchivedPolicyRestore),
     });
 
     if (res.applied) {
@@ -2317,6 +2398,7 @@ export async function applyQuarantinedItems(params: {
       });
     } else {
       remainingQuarantined += 1;
+      addRemainingReason(res.quarantineReason);
       await prisma.grokbotSyncItem.update({
         where: { id: row.id },
         data: {
@@ -2330,7 +2412,7 @@ export async function applyQuarantinedItems(params: {
     await refreshBatchCounters(batchId);
   }
 
-  return { appliedCount, remainingQuarantined };
+  return { appliedCount, remainingQuarantined, remainingReasons };
 }
 
 async function refreshBatchCounters(batchId: string) {
@@ -2514,6 +2596,12 @@ async function executeReverseRollbackOnItems(params: {
               annualPremium: pSnap.annualPremium,
               paymentMethod: pSnap.paymentMethod,
               contractor: pSnap.contractor,
+              ...(pSnap.agencyId !== undefined ? { agencyId: pSnap.agencyId } : {}),
+              ...(pSnap.isArchived !== undefined ? { isArchived: pSnap.isArchived } : {}),
+              ...(pSnap.deletedAt !== undefined
+                ? { deletedAt: pSnap.deletedAt ? new Date(pSnap.deletedAt) : null }
+                : {}),
+              ...(pSnap.status !== undefined ? { status: pSnap.status } : {}),
               ...(pSnap.isRenewalCapture !== undefined && pSnap.isRenewalCapture !== null
                 ? { isRenewalCapture: Boolean(pSnap.isRenewalCapture) }
                 : {}),
@@ -2587,7 +2675,13 @@ async function executeReverseRollbackOnItems(params: {
         const cSnap = ledger.updatedClientSnapshot;
         await tx.client.updateMany({
           where: { id: cSnap.id, agencyId },
-          data: { name: cSnap.name },
+          data: {
+            name: cSnap.name,
+            ...(cSnap.isArchived !== undefined ? { isArchived: cSnap.isArchived } : {}),
+            ...(cSnap.deletedAt !== undefined
+              ? { deletedAt: cSnap.deletedAt ? new Date(cSnap.deletedAt) : null }
+              : {}),
+          },
         });
       }
 

@@ -52,6 +52,26 @@ function revalidateProductionPaths() {
   revalidatePath("/cartera");
 }
 
+function describeQuarantineReason(reason: string | null | undefined): string {
+  switch (reason) {
+    case "UNMAPPED_AGENT":
+      return "Primero asigna el código de agente externo al asesor correspondiente en la tabla superior.";
+    case "UNMAPPED_SHARED_AGENT":
+      return "Falta asignar el co-agente (póliza compartida) en la tabla superior.";
+    case "ARCHIVED_OR_DELETED_POLICY":
+      return "La póliza está archivada o eliminada en Mi Cartera. Usa «Aprobar» en la bandeja de cuarentena para reactivarla y aplicar el recibo.";
+    case "CROSS_TENANT_POLICY_COLLISION":
+      return "Este número de póliza pertenece a otra promotoría distinta y permanece bloqueado por aislamiento multi-agencia.";
+    case "NEGATIVE_RECEIPT_ADJUSTMENT":
+    case "NEGATIVE_NET_ADJUSTMENT":
+      return "Ajuste con monto negativo: requiere aprobación manual con el botón «Aprobar» en cuarentena.";
+    case "SANITY_LIMIT_EXCEEDED":
+      return "Monto excede el umbral de seguridad: requiere aprobación manual con el botón «Aprobar».";
+    default:
+      return `No se pudo aplicar (${reason || "revisa el motivo en la bandeja"}).`;
+  }
+}
+
 export async function getGrokbotBridgeDashboard() {
   try {
     const { agency } = await verifyAacomExclusiveAdmin();
@@ -270,18 +290,35 @@ export async function saveGrokbotAgentMapping(input: {
     });
 
     let appliedPendingCount = 0;
+    let remainingQuarantined = 0;
+    let remainingReasons: Record<string, number> = {};
+    let warningMessage: string | null = null;
+
     if (input.applyPending && input.userId) {
       const res = await applyQuarantinedItems({
         insurerKey: input.insurerKey,
         externalAgentCode: code,
       });
       appliedPendingCount = res.appliedCount;
+      remainingQuarantined = res.remainingQuarantined;
+      remainingReasons = res.remainingReasons || {};
+
+      if (remainingQuarantined > 0) {
+        const topReason = Object.entries(remainingReasons).sort((a, b) => b[1] - a[1])[0]?.[0];
+        warningMessage = `${remainingQuarantined} registro(s) permanecieron en cuarentena: ${describeQuarantineReason(topReason)}`;
+      }
       if (appliedPendingCount > 0) {
         revalidateProductionPaths();
       }
     }
 
-    return { success: true, appliedPendingCount };
+    return {
+      success: true,
+      appliedPendingCount,
+      remainingQuarantined,
+      remainingReasons,
+      warningMessage,
+    };
   } catch (err: any) {
     console.error("saveGrokbotAgentMapping error:", err);
     return {
@@ -338,6 +375,7 @@ export async function resolveQuarantinedItemAction(input: {
     const res = await applyQuarantinedItems({
       itemIds: [item.id],
       forceApproveAnomalies: true,
+      allowArchivedPolicyRestore: true,
     });
 
     if (res.appliedCount === 0) {
@@ -347,11 +385,7 @@ export async function resolveQuarantinedItemAction(input: {
       });
       return {
         success: false,
-        message:
-          updated?.quarantineReason === "UNMAPPED_AGENT" ||
-          updated?.quarantineReason === "UNMAPPED_SHARED_AGENT"
-            ? "Primero asigna el código de agente externo al asesor correspondiente en la tabla superior."
-            : `No se pudo aplicar (${updated?.quarantineReason || "revisa motivo"}).`,
+        message: describeQuarantineReason(updated?.quarantineReason),
       };
     }
 
