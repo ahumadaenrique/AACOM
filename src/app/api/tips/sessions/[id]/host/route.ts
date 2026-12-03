@@ -219,6 +219,9 @@ function buildDemoHostPayload(
       laggingCount: 0,
       completedAllCount: participants.filter((p) => p.completedStep >= 8).length,
     },
+    accessMode: 'HOST' as const,
+    canControl: true,
+    canShare: false,
   };
 }
 
@@ -297,12 +300,19 @@ export async function GET(
       return NextResponse.json({ error: 'Sesión no encontrada' }, { status: 404 });
     }
 
-    // Seguridad Multi-Tenant y por Rol: Un agente no puede ver las sesiones ni diagnósticos de otro agente
+    // Seguridad Multi-Tenant y por Rol: Anfitrión, Admin de la misma promotoría o Agente compartido explícitamente (solo lectura)
+    const isHost = tipsSession.hostId === user.id;
     const isSameAgencyManager =
       (user.role === 'ADMIN' || user.role === 'SUPER_ADMIN') &&
       (user.role === 'SUPER_ADMIN' || tipsSession.agencyId === user.agencyId);
+    const isSharedViewer =
+      !isHost &&
+      !isSameAgencyManager &&
+      Boolean(tipsSession.agencyId && user.agencyId === tipsSession.agencyId) &&
+      Array.isArray(tipsSession.sharedWithAgentIds) &&
+      tipsSession.sharedWithAgentIds.includes(user.id);
 
-    if (tipsSession.hostId !== user.id && !isSameAgencyManager) {
+    if (!isHost && !isSameAgencyManager && !isSharedViewer) {
       return NextResponse.json(
         { error: 'No tienes permiso para ver los datos de esta sesión.' },
         { status: 403 }
@@ -369,6 +379,7 @@ export async function GET(
 
       return {
         ...p,
+        ...(isSharedViewer ? { linkedClient: null, linkedClientId: null } : {}),
         calculatedResults: finalCalc,
         activeStep,
         inactiveSeconds,
@@ -383,7 +394,9 @@ export async function GET(
     const readyCount = enrichedParticipants.filter((p) => p.isReadyForCurrentStep).length;
     const laggingList = enrichedParticipants.filter((p) => p.isLagging);
 
-    const creditStatus = await getAndSyncTipsBalance(tipsSession.hostId, tipsSession.agencyId);
+    const creditStatus = isSharedViewer
+      ? null
+      : await getAndSyncTipsBalance(tipsSession.hostId, tipsSession.agencyId);
 
     return NextResponse.json({
       session: {
@@ -398,6 +411,9 @@ export async function GET(
         completedAllCount: enrichedParticipants.filter((p) => p.completedStep >= 8).length,
       },
       credits: creditStatus,
+      accessMode: isSharedViewer ? 'SHARED_READ_ONLY' : 'HOST',
+      canControl: !isSharedViewer,
+      canShare: isHost || isSameAgencyManager,
     });
   } catch (error) {
     console.error('[TIPS_HOST_GET_ERROR]', error);

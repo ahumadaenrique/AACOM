@@ -1187,6 +1187,7 @@ model TipsSession {
   showBoardOnProjector Boolean           @default(true)
   inactiveThresholdSec Int               @default(180)
   customParams         Json?
+  sharedWithAgentIds   String[]          @default([])
   closedAt             DateTime?
   createdAt            DateTime          @default(now())
   updatedAt            DateTime          @updatedAt

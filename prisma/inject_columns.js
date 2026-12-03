@@ -1333,6 +1333,7 @@ async function injectColumns() {
       ALTER TABLE "SurveyReferral" ADD COLUMN IF NOT EXISTS "source" TEXT NOT NULL DEFAULT 'ENCUESTA_SATISFACCION';
       ALTER TABLE "SurveyReferral" ADD COLUMN IF NOT EXISTS "project200ContactId" TEXT;
       ALTER TABLE "Agency" ALTER COLUMN "allowProyecto200Module" SET DEFAULT true;
+      ALTER TABLE "tips_sessions" ADD COLUMN IF NOT EXISTS "sharedWithAgentIds" TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[];
     `);
     const p200MandatoryRes = await client.query(`SELECT "value" FROM "Setting" WHERE "key" = 'proyecto_200_all_agencies_mandatory_v2';`);
     if (p200MandatoryRes.rows.length === 0) {

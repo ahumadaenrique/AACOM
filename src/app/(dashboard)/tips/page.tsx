@@ -30,6 +30,7 @@ import {
   MessageCircle,
   Trash2,
   AlertTriangle,
+  Share2,
 } from 'lucide-react';
 
 interface TipsPackage {
@@ -59,6 +60,10 @@ export default function TipsDashboardPage() {
   const [qrModalSession, setQrModalSession] = useState<any>(null);
   const [sessionToDelete, setSessionToDelete] = useState<any>(null);
   const [deletingSession, setDeletingSession] = useState(false);
+  const [shareModalSession, setShareModalSession] = useState<any>(null);
+  const [shareSelectedIds, setShareSelectedIds] = useState<string[]>([]);
+  const [shareSearch, setShareSearch] = useState('');
+  const [savingShare, setSavingShare] = useState(false);
 
   // Form crear sesión
   const [newTitle, setNewTitle] = useState('');
@@ -166,6 +171,7 @@ export default function TipsDashboardPage() {
         setSelectedReportSession(null);
         setShowSettingsModal(false);
         setSessionToDelete(null);
+        setShareModalSession(null);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
@@ -251,6 +257,53 @@ export default function TipsDashboardPage() {
       alert('Error de conexión al intentar eliminar la sesión.');
     } finally {
       setDeletingSession(false);
+    }
+  };
+
+  const openShareModal = (sess: any) => {
+    setShareModalSession(sess);
+    setShareSelectedIds(
+      Array.isArray(sess.sharedWithAgentIds)
+        ? sess.sharedWithAgentIds.map((id: any) => String(id))
+        : []
+    );
+    setShareSearch('');
+  };
+
+  const handleSaveSharedAgents = async () => {
+    if (!shareModalSession) return;
+    setSavingShare(true);
+    try {
+      const res = await fetch('/api/tips/sessions', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'UPDATE_SHARED_AGENTS',
+          sessionId: shareModalSession.id,
+          agentIds: shareSelectedIds,
+          agencyId: data?.agencyConfig?.id || data?.user?.agencyId,
+        }),
+      });
+      const json = await res.json();
+      if (res.ok && json.ok) {
+        const count = Array.isArray(json.sharedWithAgentIds)
+          ? json.sharedWithAgentIds.length
+          : shareSelectedIds.length;
+        setBannerMsg(
+          count > 0
+            ? `Acceso de solo lectura compartido para ${count} agente(s) en "${shareModalSession.title}".`
+            : `Se retiró el acceso compartido en "${shareModalSession.title}".`
+        );
+        setShareModalSession(null);
+        fetchDashboard();
+      } else {
+        alert(json.error || 'No se pudo actualizar el acceso compartido.');
+      }
+    } catch (err) {
+      console.error(err);
+      alert('Error de conexión al guardar el acceso compartido.');
+    } finally {
+      setSavingShare(false);
     }
   };
 
@@ -659,8 +712,16 @@ export default function TipsDashboardPage() {
             const hotCount = participants.filter((p: any) => p.leadTier === 'HOT').length;
             const warmCount = participants.filter((p: any) => p.leadTier === 'WARM').length;
             const consumedCreditsCount = participants.filter((p: any) => p.creditConsumed).length;
+            const isSharedWithMe = Boolean(sess.isSharedWithMe);
+            const canManageShare = Boolean(
+              sess.canManageShare ?? (isManager || sess.hostId === data?.user?.id)
+            );
+            const sharedCount = Array.isArray(sess.sharedWithAgentIds)
+              ? sess.sharedWithAgentIds.length
+              : 0;
             const canDeleteSession =
-              isManager || (sess.hostId === data?.user?.id && consumedCreditsCount === 0);
+              !isSharedWithMe &&
+              (isManager || (sess.hostId === data?.user?.id && consumedCreditsCount === 0));
 
             const statusColors: Record<string, string> = {
               LOBBY: 'bg-amber-100 text-amber-800 border-amber-200',
@@ -695,6 +756,15 @@ export default function TipsDashboardPage() {
                         <span className="text-xs font-mono font-bold bg-indigo-50 text-indigo-700 px-2.5 py-0.5 rounded-lg border border-indigo-200">
                           Código: {sess.code}
                         </span>
+                        {isSharedWithMe ? (
+                          <span className="text-[11px] font-bold bg-sky-50 text-sky-700 px-2.5 py-0.5 rounded-full border border-sky-200">
+                            Compartida contigo · Solo lectura
+                          </span>
+                        ) : sharedCount > 0 ? (
+                          <span className="text-[11px] font-bold bg-teal-50 text-teal-700 px-2.5 py-0.5 rounded-full border border-teal-200">
+                            Compartida con {sharedCount} agente{sharedCount === 1 ? '' : 's'}
+                          </span>
+                        ) : null}
                       </div>
                       <h3 className="text-lg font-bold text-slate-900 mt-2">{sess.title}</h3>
                       <div className="flex items-center gap-4 text-xs text-slate-500 mt-1">
@@ -719,13 +789,29 @@ export default function TipsDashboardPage() {
                     </div>
 
                     <div className="flex items-center gap-1.5">
-                      <button
-                        onClick={() => setQrModalSession(sess)}
-                        className="p-2.5 rounded-xl bg-slate-50 hover:bg-indigo-50 text-slate-700 hover:text-indigo-600 border border-slate-200 transition"
-                        title="Ver QR y enlaces de acceso"
-                      >
-                        <QrCode className="w-5 h-5" />
-                      </button>
+                      {!isSharedWithMe && (
+                        <button
+                          onClick={() => setQrModalSession(sess)}
+                          className="p-2.5 rounded-xl bg-slate-50 hover:bg-indigo-50 text-slate-700 hover:text-indigo-600 border border-slate-200 transition"
+                          title="Ver QR y enlaces de acceso"
+                        >
+                          <QrCode className="w-5 h-5" />
+                        </button>
+                      )}
+                      {canManageShare && (
+                        <button
+                          type="button"
+                          onClick={() => openShareModal(sess)}
+                          className={`p-2.5 rounded-xl border transition ${
+                            sharedCount > 0
+                              ? 'bg-teal-50 hover:bg-teal-100 text-teal-700 border-teal-200'
+                              : 'bg-slate-50 hover:bg-indigo-50 text-slate-700 hover:text-indigo-600 border-slate-200'
+                          }`}
+                          title="Compartir resultados y diagnósticos con agentes de tu promotoría"
+                        >
+                          <Share2 className="w-5 h-5" />
+                        </button>
+                      )}
                       {canDeleteSession && (
                         <button
                           onClick={() => setSessionToDelete(sess)}
@@ -775,38 +861,46 @@ export default function TipsDashboardPage() {
                       className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-sm transition"
                     >
                       <Smartphone className="w-3.5 h-3.5" />
-                      {sess.status === 'CLOSED' ? 'Ver Consola / Detalle' : 'Dirigir Sesión (Host)'}
+                      {isSharedWithMe
+                        ? 'Ver Resultados y Diagnósticos'
+                        : sess.status === 'CLOSED'
+                        ? 'Ver Consola / Detalle'
+                        : 'Dirigir Sesión (Host)'}
                     </Link>
-                    <Link
-                      href={`/tips/proyector/${sess.projectorToken}`}
-                      target="_blank"
-                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition"
-                    >
-                      <Monitor className="w-3.5 h-3.5" />
-                      Proyector
-                      <ExternalLink className="w-3 h-3 opacity-70" />
-                    </Link>
+                    {!isSharedWithMe && (
+                      <Link
+                        href={`/tips/proyector/${sess.projectorToken}`}
+                        target="_blank"
+                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition"
+                      >
+                        <Monitor className="w-3.5 h-3.5" />
+                        Proyector
+                        <ExternalLink className="w-3 h-3 opacity-70" />
+                      </Link>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-2">
-                    <a
-                      href={`https://wa.me/?text=${encodeURIComponent(
-                        `✨ *Invitación al Taller Interactivo TIPS: ${sess.title}*\n📍 Sede: ${
-                          sess.location || 'Presencial'
-                        }\n🔑 Código de sala: *${
-                          sess.code
-                        }*\n\nConéctate desde tu celular sin instalar nada para descubrir tu Número Mágico y tu Diagnóstico Patrimonial en vivo:\n👉 ${originUrl}/tips/sala/${
-                          sess.code
-                        }`
-                      )}`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 px-3 py-2 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-bold transition"
-                      title="Enviar invitación ejecutiva por WhatsApp"
-                    >
-                      <MessageCircle className="w-3.5 h-3.5 text-emerald-600" />
-                      Invitar
-                    </a>
+                    {!isSharedWithMe && (
+                      <a
+                        href={`https://wa.me/?text=${encodeURIComponent(
+                          `✨ *Invitación al Taller Interactivo TIPS: ${sess.title}*\n📍 Sede: ${
+                            sess.location || 'Presencial'
+                          }\n🔑 Código de sala: *${
+                            sess.code
+                          }*\n\nConéctate desde tu celular sin instalar nada para descubrir tu Número Mágico y tu Diagnóstico Patrimonial en vivo:\n👉 ${originUrl}/tips/sala/${
+                            sess.code
+                          }`
+                        )}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 px-3 py-2 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-bold transition"
+                        title="Enviar invitación ejecutiva por WhatsApp"
+                      >
+                        <MessageCircle className="w-3.5 h-3.5 text-emerald-600" />
+                        Invitar
+                      </a>
+                    )}
                     <button
                       onClick={() => setSelectedReportSession(sess)}
                       className="inline-flex items-center gap-1 px-3 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-semibold"
@@ -1773,6 +1867,156 @@ export default function TipsDashboardPage() {
           </div>
         </div>
       )}
+
+      {/* MODAL 8: COMPARTIR ACCESO DE SOLO LECTURA A RESULTADOS Y DIAGNÓSTICOS */}
+      {shareModalSession && (() => {
+        const eligibleAgents = (data?.agencyAgents || []).filter(
+          (ag: any) => ag.id !== shareModalSession.hostId
+        );
+        const filteredEligible = eligibleAgents.filter((ag: any) => {
+          if (!shareSearch.trim()) return true;
+          const q = shareSearch.trim().toLowerCase();
+          return (
+            String(ag.name || '').toLowerCase().includes(q) ||
+            String(ag.email || '').toLowerCase().includes(q)
+          );
+        });
+        return (
+          <div
+            onClick={() => !savingShare && setShareModalSession(null)}
+            className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="bg-white rounded-3xl max-w-lg w-full p-6 sm:p-7 shadow-2xl space-y-5 max-h-[90vh] flex flex-col"
+            >
+              <div className="flex items-start gap-3.5">
+                <div className="w-11 h-11 rounded-2xl bg-indigo-100 text-indigo-600 flex items-center justify-center shrink-0 border border-indigo-200">
+                  <Share2 className="w-5 h-5" />
+                </div>
+                <div>
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-indigo-600">
+                    Acceso Compartido · Solo Lectura
+                  </span>
+                  <h3 className="text-lg font-extrabold text-slate-900">
+                    Compartir Resultados de Sesión TIPS
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Sala <strong className="text-slate-800">{shareModalSession.title}</strong> · Código{' '}
+                    <span className="font-mono font-bold text-indigo-700">{shareModalSession.code}</span>
+                  </p>
+                </div>
+              </div>
+
+              <div className="bg-sky-50 border border-sky-200 rounded-2xl p-3.5 text-xs text-sky-900 space-y-1">
+                <p className="font-bold flex items-center gap-1.5">
+                  <ShieldCheck className="w-4 h-4 text-sky-600 shrink-0" />
+                  Permisos protegidos para agentes de tu misma promotoría:
+                </p>
+                <p className="text-sky-800 leading-relaxed">
+                  Los agentes marcados podrán ver el tablero de resultados, diagnósticos, PDF y WhatsApp de los participantes de esta sesión en <strong>solo lectura</strong>. No podrán pausar, cerrar, expulsar asistentes, borrar la sala ni ver tus pólizas o saldo de créditos.
+                </p>
+              </div>
+
+              <div className="space-y-2.5 flex-1 min-h-0 flex flex-col">
+                <div className="flex items-center justify-between gap-2">
+                  <input
+                    type="text"
+                    value={shareSearch}
+                    onChange={(e) => setShareSearch(e.target.value)}
+                    placeholder="Buscar agente por nombre o correo..."
+                    className="flex-1 rounded-xl border border-slate-200 px-3 py-2 text-xs focus:outline-none focus:border-indigo-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShareSelectedIds(eligibleAgents.map((a: any) => a.id))}
+                    className="px-2.5 py-2 rounded-xl border border-slate-200 text-[11px] font-bold text-slate-600 hover:bg-slate-50 shrink-0"
+                  >
+                    Todos
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShareSelectedIds([])}
+                    className="px-2.5 py-2 rounded-xl border border-slate-200 text-[11px] font-bold text-slate-600 hover:bg-slate-50 shrink-0"
+                  >
+                    Ninguno
+                  </button>
+                </div>
+
+                <div className="overflow-y-auto max-h-60 border border-slate-200 rounded-2xl divide-y divide-slate-100">
+                  {filteredEligible.length === 0 ? (
+                    <div className="p-5 text-center text-xs text-slate-500">
+                      No se encontraron agentes activos en tu promotoría.
+                    </div>
+                  ) : (
+                    filteredEligible.map((ag: any) => {
+                      const checked = shareSelectedIds.includes(ag.id);
+                      return (
+                        <label
+                          key={ag.id}
+                          className={`flex items-center justify-between gap-3 px-3.5 py-2.5 cursor-pointer transition text-xs ${
+                            checked ? 'bg-indigo-50/60' : 'hover:bg-slate-50'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() =>
+                                setShareSelectedIds((prev) =>
+                                  prev.includes(ag.id)
+                                    ? prev.filter((id) => id !== ag.id)
+                                    : [...prev, ag.id]
+                                )
+                              }
+                              className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                            />
+                            <div className="min-w-0">
+                              <div className="font-bold text-slate-900 truncate">
+                                {ag.name || ag.email}
+                              </div>
+                              {ag.name && (
+                                <div className="text-[11px] text-slate-500 truncate">{ag.email}</div>
+                              )}
+                            </div>
+                          </div>
+                          <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 shrink-0">
+                            {ag.role}
+                          </span>
+                        </label>
+                      );
+                    })
+                  )}
+                </div>
+
+                <div className="text-[11px] font-semibold text-slate-500">
+                  Seleccionados: <strong className="text-indigo-700">{shareSelectedIds.length}</strong> agente(s)
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
+                <button
+                  type="button"
+                  disabled={savingShare}
+                  onClick={() => setShareModalSession(null)}
+                  className="px-4 py-2.5 rounded-xl border border-slate-200 text-xs font-bold text-slate-600 hover:bg-slate-50"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  disabled={savingShare}
+                  onClick={handleSaveSharedAgents}
+                  className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-extrabold flex items-center gap-1.5 shadow-sm"
+                >
+                  <Share2 className="w-4 h-4" />
+                  {savingShare ? 'Guardando...' : 'Guardar Acceso Compartido'}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

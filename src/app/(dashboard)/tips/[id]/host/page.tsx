@@ -268,6 +268,8 @@ export default function TipsHostConsolePage() {
   }
 
   const sess = data.session;
+  const isReadOnly =
+    data?.accessMode === 'SHARED_READ_ONLY' || data?.canControl === false;
   const stats = data.stats || {
     totalConnected: 0,
     readyForUnlockedStep: 0,
@@ -291,7 +293,9 @@ export default function TipsHostConsolePage() {
   const alreadyBilledCount = participants.filter((p) => p.creditConsumed).length;
   const remainingExpectedSeats = Math.max(0, (sess.expectedCapacity || 30) - alreadyBilledCount);
   const hasCreditShortfall =
-    sess.status !== 'CLOSED' && (credits.totalAvailableForHost || 0) < remainingExpectedSeats;
+    !isReadOnly &&
+    sess.status !== 'CLOSED' &&
+    (credits.totalAvailableForHost || 0) < remainingExpectedSeats;
 
   const appointmentCount = participants.filter(
     (p) => p.calculatedResults?.appointmentRequested
@@ -756,15 +760,29 @@ export default function TipsHostConsolePage() {
                 ? '⏸️ Sesión en Pausa'
                 : '🔒 Sesión Cerrada'}
             </span>
-            <span className="text-xs bg-amber-400/15 text-amber-300 border border-amber-400/30 px-2.5 py-1 rounded-lg font-semibold flex items-center gap-1">
-              <Coins className="w-3.5 h-3.5" />
-              Créditos disponibles: {credits.totalAvailableForHost}
-            </span>
+            {isReadOnly ? (
+              <span className="text-xs bg-sky-400/15 text-sky-200 border border-sky-400/30 px-2.5 py-1 rounded-lg font-semibold flex items-center gap-1">
+                <Eye className="w-3.5 h-3.5" />
+                Acceso Compartido (Solo Lectura)
+              </span>
+            ) : (
+              <span className="text-xs bg-amber-400/15 text-amber-300 border border-amber-400/30 px-2.5 py-1 rounded-lg font-semibold flex items-center gap-1">
+                <Coins className="w-3.5 h-3.5" />
+                Créditos disponibles: {credits.totalAvailableForHost}
+              </span>
+            )}
           </div>
           <h1 className="text-xl sm:text-2xl font-extrabold pt-1">{sess.title}</h1>
         </div>
 
-        {/* Botonera Maestra del Host */}
+        {/* Botonera Maestra del Host (oculta en modo compartido solo lectura) */}
+        {isReadOnly ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white/10 text-slate-200 text-xs font-semibold border border-white/10">
+              Anfitrión: <strong className="text-white">{sess.host?.name || 'Titular'}</strong>
+            </span>
+          </div>
+        ) : (
         <div className="flex flex-wrap items-center gap-2">
           <button
             onClick={() => setShowQrModal(true)}
@@ -884,6 +902,7 @@ export default function TipsHostConsolePage() {
             </button>
           )}
         </div>
+        )}
       </div>
 
       {/* Alerta Preventiva de Créditos vs. Aforo Esperado */}
@@ -915,7 +934,7 @@ export default function TipsHostConsolePage() {
       )}
 
       {/* Teleprompter + Lámina Visual de Apoyo del Expositor en Vivo */}
-      {(() => {
+      {!isReadOnly && (() => {
         const defaultLiveSlide = sess.status === 'CLOSED' ? 9 : sess.unlockedStep || 0;
         const viewedStep = previewStepOverride !== null ? previewStepOverride : defaultLiveSlide;
         const viewedDef =
@@ -1084,7 +1103,7 @@ export default function TipsHostConsolePage() {
                 <AlertTriangle className="w-4 h-4 text-amber-500" />
                 Rezagados en este bloque ({laggingParticipants.length})
               </span>
-              {laggingParticipants.some((p) => (p.inactiveSeconds || 0) >= 1800) ? (
+              {!isReadOnly && laggingParticipants.some((p) => (p.inactiveSeconds || 0) >= 1800) ? (
                 <button
                   type="button"
                   onClick={() => {
@@ -1136,7 +1155,7 @@ export default function TipsHostConsolePage() {
             )}
           </div>
 
-          {sess.status !== 'CLOSED' && (
+          {!isReadOnly && sess.status !== 'CLOSED' && (
             <div className="space-y-2">
               <button
                 onClick={() =>
@@ -1236,7 +1255,7 @@ export default function TipsHostConsolePage() {
                     <span className="text-[11px] font-semibold text-slate-500">
                       {isUnlocked ? '🔓 Abierto en celulares' : '🔒 Bloqueado'}
                     </span>
-                    {sess.status !== 'CLOSED' && (
+                    {!isReadOnly && sess.status !== 'CLOSED' && (
                       <div className="flex items-center gap-1.5">
                         {isUnlocked && (
                           <button
@@ -1290,19 +1309,23 @@ export default function TipsHostConsolePage() {
           <div>
             <span className="text-xs font-bold uppercase text-indigo-600 flex items-center gap-1">
               <LockKeyhole className="w-3.5 h-3.5" />
-              Vista Privada Exclusiva del Host (Cifrada LFPDPPP)
+              {isReadOnly
+                ? 'Vista Compartida de Resultados y Diagnósticos (Solo Lectura · LFPDPPP)'
+                : 'Vista Privada Exclusiva del Host (Cifrada LFPDPPP)'}
             </span>
             <h2 className="text-lg font-extrabold text-slate-900">
               Participantes Conectados y Diagnóstico en Tiempo Real ({participants.length})
             </h2>
           </div>
-          <span className="text-xs text-slate-500 max-w-md text-right">
-            Haz clic en <strong>"Ver Ficha Completa"</strong> para inspeccionar montos y brechas.{' '}
-            <span className="text-indigo-700 font-semibold">
-              Nota: Los asistentes pasan a tu Cartera cuando piden cita en el Paso 8 o al presionar
-              "Cerrar Taller y Enviar al Embudo".
+          {!isReadOnly && (
+            <span className="text-xs text-slate-500 max-w-md text-right">
+              Haz clic en <strong>"Ver Ficha Completa"</strong> para inspeccionar montos y brechas.{' '}
+              <span className="text-indigo-700 font-semibold">
+                Nota: Los asistentes pasan a tu Cartera cuando piden cita en el Paso 8 o al presionar
+                "Cerrar Taller y Enviar al Embudo".
+              </span>
             </span>
-          </span>
+          )}
         </div>
 
         {/* Barra de Filtros Rápidos 1-Click y Buscador en Vivo */}
@@ -1526,22 +1549,26 @@ export default function TipsHostConsolePage() {
                           >
                             <Printer className="w-4 h-4 inline" />
                           </button>
-                          <span className="h-4 w-px bg-slate-200 mx-1" />
-                          <button
-                            onClick={() => {
-                              if (
-                                confirm(
-                                  `¿Confirmas expulsar a "${p.fullName || p.nickname || 'este asistente'}" de la sesión TIPS? Esta acción eliminará su registro del taller.`
-                                )
-                              ) {
-                                sendCommand({ action: 'KICK_PARTICIPANT', participantId: p.id });
-                              }
-                            }}
-                            className="p-1.5 rounded-xl text-rose-500 hover:bg-rose-50 border border-transparent hover:border-rose-200"
-                            title="Expulsar asistente de la sala"
-                          >
-                            <UserX className="w-4 h-4 inline" />
-                          </button>
+                          {!isReadOnly && (
+                            <>
+                              <span className="h-4 w-px bg-slate-200 mx-1" />
+                              <button
+                                onClick={() => {
+                                  if (
+                                    confirm(
+                                      `¿Confirmas expulsar a "${p.fullName || p.nickname || 'este asistente'}" de la sesión TIPS? Esta acción eliminará su registro del taller.`
+                                    )
+                                  ) {
+                                    sendCommand({ action: 'KICK_PARTICIPANT', participantId: p.id });
+                                  }
+                                }}
+                                className="p-1.5 rounded-xl text-rose-500 hover:bg-rose-50 border border-transparent hover:border-rose-200"
+                                title="Expulsar asistente de la sala"
+                              >
+                                <UserX className="w-4 h-4 inline" />
+                              </button>
+                            </>
+                          )}
                         </div>
                       </td>
                     </tr>

@@ -218,9 +218,15 @@ export async function GET(req: Request) {
     const whereClause =
       isManager && viewScope === 'agency'
         ? { agencyId: effectiveAgencyId }
-        : { hostId: user.id, agencyId: effectiveAgencyId };
+        : {
+            agencyId: effectiveAgencyId,
+            OR: [
+              { hostId: user.id },
+              { sharedWithAgentIds: { has: user.id } },
+            ],
+          };
 
-    const sessions = await prisma.tipsSession.findMany({
+    const rawSessions = await prisma.tipsSession.findMany({
       where: whereClause,
       orderBy: { createdAt: 'desc' },
       include: {
@@ -248,6 +254,22 @@ export async function GET(req: Request) {
       },
     });
 
+    const sessions = rawSessions.map((s) => {
+      const isSharedWithMe =
+        s.hostId !== user.id &&
+        !isManager &&
+        Array.isArray(s.sharedWithAgentIds) &&
+        s.sharedWithAgentIds.includes(user.id);
+      return {
+        ...s,
+        isSharedWithMe,
+        canManageShare: isManager || s.hostId === user.id,
+        participants: isSharedWithMe
+          ? s.participants.map((p) => ({ ...p, linkedClientId: null }))
+          : s.participants,
+      };
+    });
+
     const agencyConfig = effectiveAgencyId
       ? await prisma.agency.findUnique({
           where: { id: effectiveAgencyId },
@@ -268,24 +290,23 @@ export async function GET(req: Request) {
         })
       : null;
 
-    // Lista de agentes activos de la promotoría (aislamiento estricto por agencyId) para el selector de créditos compartidos
-    const agencyAgents =
-      isManager && effectiveAgencyId
-        ? await prisma.user.findMany({
-            where: {
-              agencyId: effectiveAgencyId,
-              active: true,
-            },
-            select: {
-              id: true,
-              name: true,
-              email: true,
-              role: true,
-              tipsCreditsBalance: true,
-            },
-            orderBy: { name: 'asc' },
-          })
-        : [];
+    // Lista de agentes activos de la promotoría (aislamiento estricto por agencyId) para créditos compartidos y compartir sesiones
+    const agencyAgents = effectiveAgencyId
+      ? await prisma.user.findMany({
+          where: {
+            agencyId: effectiveAgencyId,
+            active: true,
+          },
+          select: {
+            id: true,
+            name: true,
+            email: true,
+            role: true,
+            ...(isManager ? { tipsCreditsBalance: true } : {}),
+          },
+          orderBy: { name: 'asc' },
+        })
+      : [];
 
     return NextResponse.json({
       user: {
@@ -413,13 +434,84 @@ export async function PATCH(req: Request) {
       where: { email: session.user.email },
     });
 
-    const effectiveRole = (session.user as any).role || user?.role;
-    if (!user || (effectiveRole !== 'ADMIN' && effectiveRole !== 'SUPER_ADMIN' && user.role !== 'SUPER_ADMIN')) {
-      return NextResponse.json({ error: 'Permisos insuficientes' }, { status: 403 });
+    if (!user) {
+      return NextResponse.json({ error: 'Usuario no encontrado' }, { status: 404 });
     }
 
     const body = await req.json().catch(() => ({}));
+    const effectiveRole = (session.user as any).role || user.role;
     const effectiveAgencyId = await resolveEffectiveAgencyId(req, session, user, body.agencyId);
+    const isManager =
+      effectiveRole === 'ADMIN' ||
+      effectiveRole === 'SUPER_ADMIN' ||
+      user.role === 'SUPER_ADMIN' ||
+      user.role === 'ADMIN';
+
+    // Compartir acceso de solo lectura a los resultados/diagnósticos con agentes activos de la misma promotoría
+    if (body.action === 'UPDATE_SHARED_AGENTS') {
+      const targetSessionId = String(body.sessionId || '').trim();
+      if (!targetSessionId || !Array.isArray(body.agentIds)) {
+        return NextResponse.json(
+          { error: 'Se requiere sessionId y la lista de agentIds.' },
+          { status: 400 }
+        );
+      }
+
+      const tipsSession = await prisma.tipsSession.findUnique({
+        where: { id: targetSessionId },
+        select: { id: true, hostId: true, agencyId: true },
+      });
+
+      if (!tipsSession) {
+        return NextResponse.json({ error: 'Sesión no encontrada' }, { status: 404 });
+      }
+
+      const belongsToAgency =
+        user.role === 'SUPER_ADMIN' || tipsSession.agencyId === effectiveAgencyId;
+      const canManage = isManager || tipsSession.hostId === user.id;
+
+      if (!belongsToAgency || !canManage) {
+        return NextResponse.json(
+          { error: 'No tienes permiso para compartir esta sesión.' },
+          { status: 403 }
+        );
+      }
+
+      const rawIds: string[] = Array.from(
+        new Set<string>(
+          (body.agentIds as unknown[]).map((x) => String(x).trim()).filter(Boolean)
+        )
+      ).filter((id) => id !== tipsSession.hostId);
+
+      const targetAgencyId = tipsSession.agencyId || effectiveAgencyId;
+      const validUsers =
+        rawIds.length > 0 && targetAgencyId
+          ? await prisma.user.findMany({
+              where: {
+                id: { in: rawIds },
+                agencyId: targetAgencyId,
+                active: true,
+              },
+              select: { id: true },
+            })
+          : [];
+      const validIds = validUsers.map((u) => u.id);
+
+      await prisma.tipsSession.update({
+        where: { id: tipsSession.id },
+        data: { sharedWithAgentIds: validIds },
+      });
+
+      return NextResponse.json({
+        ok: true,
+        sessionId: tipsSession.id,
+        sharedWithAgentIds: validIds,
+      });
+    }
+
+    if (!isManager) {
+      return NextResponse.json({ error: 'Permisos insuficientes' }, { status: 403 });
+    }
 
     // Si es SUPER_ADMIN y desea abonar créditos de cortesía / prueba
     if (body.action === 'GRANT_BONUS_CREDITS' && user.role === 'SUPER_ADMIN') {
