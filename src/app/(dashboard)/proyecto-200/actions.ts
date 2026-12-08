@@ -4,6 +4,111 @@ import { auth } from "@/auth";
 import { prisma } from "@/lib/prisma";
 import { revalidatePath } from "next/cache";
 
+const REFERRAL_PRIORITY_SOURCES = new Set([
+  "REFERIDO_25_PUNTOS",
+  "ENCUESTA_SATISFACCION",
+  "REFERIDO_DIRECTO",
+]);
+
+function isFreshPriorityReferral(contact: {
+  source?: string | null;
+  status?: string | null;
+  attemptsCount?: number | null;
+  classification?: string | null;
+}): boolean {
+  if (
+    contact.classification === "DESCALIFICADO" ||
+    contact.status === "DESCARTADO"
+  ) {
+    return false;
+  }
+  const src = (contact.source || "").toUpperCase();
+  return (
+    REFERRAL_PRIORITY_SOURCES.has(src) &&
+    contact.status === "POR_CONTACTAR" &&
+    (contact.attemptsCount || 0) === 0
+  );
+}
+
+function getContactPriorityTier(
+  contact: {
+    source?: string | null;
+    status?: string | null;
+    attemptsCount?: number | null;
+    classification?: string | null;
+    nextActionAt?: Date | string | null;
+  },
+  endOfToday: Date
+): number {
+  if (
+    contact.classification === "DESCALIFICADO" ||
+    contact.status === "DESCARTADO"
+  ) {
+    return 3;
+  }
+  if (isFreshPriorityReferral(contact)) {
+    return 0;
+  }
+  if (
+    contact.status === "RECORDATORIO_PROGRAMADO" &&
+    contact.nextActionAt &&
+    new Date(contact.nextActionAt) <= endOfToday
+  ) {
+    return 1;
+  }
+  return 2;
+}
+
+function compareProject200Contacts<
+  T extends {
+    source?: string | null;
+    status?: string | null;
+    attemptsCount?: number | null;
+    classification?: string | null;
+    nextActionAt?: Date | string | null;
+    priorityScore: number;
+    createdAt: Date | string;
+  }
+>(a: T, b: T, endOfToday: Date): number {
+  const tierA = getContactPriorityTier(a, endOfToday);
+  const tierB = getContactPriorityTier(b, endOfToday);
+  if (tierA !== tierB) return tierA - tierB;
+
+  if (tierA === 1) {
+    const timeA = a.nextActionAt
+      ? new Date(a.nextActionAt).getTime()
+      : Number.MAX_SAFE_INTEGER;
+    const timeB = b.nextActionAt
+      ? new Date(b.nextActionAt).getTime()
+      : Number.MAX_SAFE_INTEGER;
+    if (timeA !== timeB) return timeA - timeB;
+  }
+
+  if (b.priorityScore !== a.priorityScore) {
+    return b.priorityScore - a.priorityScore;
+  }
+  const attDiff = (a.attemptsCount || 0) - (b.attemptsCount || 0);
+  if (attDiff !== 0) return attDiff;
+
+  return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+}
+
+function appendFormattedNote(
+  existingNotes: string | null | undefined,
+  incomingNote?: string | null
+): string | null {
+  const trimmed = (incomingNote || "").trim();
+  if (!trimmed) return existingNotes ?? null;
+  const now = new Date();
+  const dd = String(now.getDate()).padStart(2, "0");
+  const mm = String(now.getMonth() + 1).padStart(2, "0");
+  const stamped = `[${dd}/${mm}] ${trimmed}`;
+  if (!existingNotes || !existingNotes.trim()) {
+    return stamped;
+  }
+  return `${existingNotes.trim()}\n${stamped}`;
+}
+
 function calculatePriorityScore(params: {
   closingProbability: string;
   estimatedSalary: number;
@@ -11,6 +116,14 @@ function calculatePriorityScore(params: {
   source?: string;
   attemptsCount?: number;
 }): number {
+  const src = (params.source || "").toUpperCase();
+  if (
+    REFERRAL_PRIORITY_SOURCES.has(src) &&
+    (params.attemptsCount || 0) === 0
+  ) {
+    return 100;
+  }
+
   let score = 0;
 
   const prob = (params.closingProbability || "MEDIA").toUpperCase();
@@ -26,9 +139,11 @@ function calculatePriorityScore(params: {
   else score += 3;
 
   const rel = (params.relationship || "").toLowerCase();
-  const src = (params.source || "").toUpperCase();
 
-  if (src === "ENCUESTA_SATISFACCION" || src === "REFERIDO_DIRECTO" || rel.includes("referid")) {
+  if (
+    REFERRAL_PRIORITY_SOURCES.has(src) ||
+    rel.includes("referid")
+  ) {
     score += 20;
   } else if (rel.includes("familiar") || rel.includes("amigo") || rel.includes("hermano") || rel.includes("primo")) {
     score += 18;
@@ -397,6 +512,10 @@ export async function getProject200DashboardData() {
       estimatedMonthlySavingsPotential,
     };
 
+    const sortedContacts = [...contacts].sort((a, b) =>
+      compareProject200Contacts(a, b, endOfToday)
+    );
+
     return {
       success: true,
       user: {
@@ -407,7 +526,7 @@ export async function getProject200DashboardData() {
         agencyId: effectiveAgencyId,
         agencyName: user.agency?.name || "Grupo AACOM",
       },
-      contacts,
+      contacts: sortedContacts,
       pendingSurveyReferrals,
       unimportedReferrals: pendingSurveyReferrals,
       recentLogs,
@@ -1081,11 +1200,7 @@ export async function recordGuidedProspectingAction(input: {
         nextActionAt,
         scheduledMeetingAt,
         priorityScore,
-        notes: input.notes
-          ? contact.notes
-            ? `${contact.notes} | ${input.notes.trim()}`
-            : input.notes.trim()
-          : contact.notes,
+        notes: appendFormattedNote(contact.notes, input.notes),
       },
       include: {
         logs: {
@@ -1212,11 +1327,7 @@ export async function addProject200ContactLogAndSchedule(input: {
         status: nextStatus,
         nextActionAt,
         scheduledMeetingAt,
-        notes: cleanNote
-          ? contact.notes
-            ? `${contact.notes} | ${cleanNote}`
-            : cleanNote
-          : contact.notes,
+        notes: appendFormattedNote(contact.notes, cleanNote),
       },
       include: {
         logs: {
@@ -1739,7 +1850,7 @@ export async function getProject200CrmContactsPage(params: {
     const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
     const safePage = Math.min(Math.max(1, Math.floor(Number(params?.page) || 1)), totalPages);
 
-    const contacts = await prisma.project200Contact.findMany({
+    const allMatchingContacts = await prisma.project200Contact.findMany({
       where,
       include: {
         _count: {
@@ -1751,9 +1862,18 @@ export async function getProject200CrmContactsPage(params: {
         },
       },
       orderBy: [{ priorityScore: "desc" }, { createdAt: "desc" }],
-      skip: (safePage - 1) * pageSize,
-      take: pageSize,
     });
+
+    const endOfToday = new Date();
+    endOfToday.setHours(23, 59, 59, 999);
+    allMatchingContacts.sort((a, b) =>
+      compareProject200Contacts(a, b, endOfToday)
+    );
+
+    const contacts = allMatchingContacts.slice(
+      (safePage - 1) * pageSize,
+      safePage * pageSize
+    );
 
     return {
       success: true,

@@ -392,6 +392,7 @@ export default function Proyecto200Client({
     return tomorrow.toISOString().split("T")[0];
   });
   const [scheduledTime, setScheduledTime] = useState<string>("17:00");
+  const [appointmentNotesInput, setAppointmentNotesInput] = useState<string>("");
   const [reminderDate, setReminderDate] = useState<string>(() =>
     computePresetDateString("15D")
   );
@@ -700,17 +701,59 @@ export default function Proyecto200Client({
     }
   };
 
-  // Recordatorios programados cuya fecha ya llegó (hoy o vencidos)
+  const REFERRAL_PRIORITY_SOURCES = useMemo(
+    () =>
+      new Set([
+        "REFERIDO_25_PUNTOS",
+        "ENCUESTA_SATISFACCION",
+        "REFERIDO_DIRECTO",
+      ]),
+    []
+  );
+
+  const isFreshPriorityReferral = (c: any) => {
+    if (!c) return false;
+    if (c.classification === "DESCALIFICADO" || c.status === "DESCARTADO") {
+      return false;
+    }
+    const src = (c.source || "").toUpperCase();
+    return (
+      REFERRAL_PRIORITY_SOURCES.has(src) &&
+      c.status === "POR_CONTACTAR" &&
+      (c.attemptsCount || 0) === 0
+    );
+  };
+
+  const getReminderOverdueDays = (dateVal: any): number => {
+    if (!dateVal) return 0;
+    const target = new Date(dateVal);
+    if (isNaN(target.getTime())) return 0;
+    const todayStart = new Date();
+    todayStart.setHours(0, 0, 0, 0);
+    const targetDayStart = new Date(target);
+    targetDayStart.setHours(0, 0, 0, 0);
+    const diffDays = Math.floor(
+      (todayStart.getTime() - targetDayStart.getTime()) / (1000 * 60 * 60 * 24)
+    );
+    return Math.max(0, diffDays);
+  };
+
+  // Recordatorios programados cuya fecha ya llegó (hoy o vencidos), ordenados del más atrasado al más reciente
   const remindersDueToday = useMemo(() => {
     const endOfToday = new Date();
     endOfToday.setHours(23, 59, 59, 999);
-    return contacts.filter(
-      (c) =>
-        c.classification !== "DESCALIFICADO" &&
-        c.status === "RECORDATORIO_PROGRAMADO" &&
-        c.nextActionAt &&
-        new Date(c.nextActionAt) <= endOfToday
-    );
+    return contacts
+      .filter(
+        (c) =>
+          c.classification !== "DESCALIFICADO" &&
+          c.status === "RECORDATORIO_PROGRAMADO" &&
+          c.nextActionAt &&
+          new Date(c.nextActionAt) <= endOfToday
+      )
+      .sort(
+        (a, b) =>
+          new Date(a.nextActionAt).getTime() - new Date(b.nextActionAt).getTime()
+      );
   }, [contacts]);
 
   // Cola priorizada para el Piloto Automático de Prospección
@@ -737,6 +780,7 @@ export default function Proyecto200Client({
 
     const readyNow = eligible.filter(
       (c) =>
+        isFreshPriorityReferral(c) ||
         c.status === "RECORDATORIO_PROGRAMADO" ||
         !c.nextActionAt ||
         new Date(c.nextActionAt) <= now
@@ -745,17 +789,38 @@ export default function Proyecto200Client({
     const listToSort = readyNow.length > 0 ? readyNow : eligible;
 
     return [...listToSort].sort((a, b) => {
-      const aIsDueReminder = a.status === "RECORDATORIO_PROGRAMADO" ? 1 : 0;
-      const bIsDueReminder = b.status === "RECORDATORIO_PROGRAMADO" ? 1 : 0;
-      if (bIsDueReminder !== aIsDueReminder) {
-        return bIsDueReminder - aIsDueReminder;
+      const tierA = isFreshPriorityReferral(a)
+        ? 0
+        : a.status === "RECORDATORIO_PROGRAMADO"
+        ? 1
+        : 2;
+      const tierB = isFreshPriorityReferral(b)
+        ? 0
+        : b.status === "RECORDATORIO_PROGRAMADO"
+        ? 1
+        : 2;
+      if (tierA !== tierB) {
+        return tierA - tierB;
+      }
+      if (tierA === 1) {
+        const timeA = a.nextActionAt
+          ? new Date(a.nextActionAt).getTime()
+          : Number.MAX_SAFE_INTEGER;
+        const timeB = b.nextActionAt
+          ? new Date(b.nextActionAt).getTime()
+          : Number.MAX_SAFE_INTEGER;
+        if (timeA !== timeB) {
+          return timeA - timeB;
+        }
       }
       if (b.priorityScore !== a.priorityScore) {
         return b.priorityScore - a.priorityScore;
       }
-      return (a.attemptsCount || 0) - (b.attemptsCount || 0);
+      const attDiff = (a.attemptsCount || 0) - (b.attemptsCount || 0);
+      if (attDiff !== 0) return attDiff;
+      return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
     });
-  }, [contacts]);
+  }, [contacts, REFERRAL_PRIORITY_SOURCES]);
 
   // Anclaje automático de Contacto en Estación (Contact Lock):
   // En cuanto hay un contacto en la cola y ninguno está seleccionado, lo fija para que nunca salte solo en un re-render
@@ -780,6 +845,7 @@ export default function Proyecto200Client({
     setCallSeconds(0);
     setActionNotes("");
     setPilotoActionModal(null);
+    setAppointmentNotesInput("");
     setReminderReasonInput("");
     setDisqReasonInput("");
     setDisqPreset("");
@@ -1647,6 +1713,8 @@ export default function Proyecto200Client({
 
     const combinedNotesForReminder =
       reminderReasonInput.trim() || actionNotes.trim();
+    const combinedNotesForAppointment =
+      appointmentNotesInput.trim() || actionNotes.trim();
 
     if (
       actionType === "RECORDATORIO_PROGRAMADO" &&
@@ -1697,6 +1765,8 @@ export default function Proyecto200Client({
         notes:
           actionType === "RECORDATORIO_PROGRAMADO"
             ? combinedNotesForReminder
+            : actionType === "CITA_AGENDADA"
+            ? combinedNotesForAppointment || undefined
             : actionNotes.trim() || undefined,
       });
 
@@ -2521,7 +2591,9 @@ export default function Proyecto200Client({
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
-            {remindersDueToday.slice(0, 6).map((rem: any) => (
+            {remindersDueToday.slice(0, 6).map((rem: any) => {
+              const overdueDays = getReminderOverdueDays(rem.nextActionAt);
+              return (
               <div
                 key={rem.id}
                 className="bg-white/10 backdrop-blur-xs rounded-xl p-3 border border-white/15 flex items-center justify-between gap-2.5"
@@ -2533,8 +2605,19 @@ export default function Proyecto200Client({
                       ({rem.phone})
                     </span>
                   </div>
-                  <div className="text-[11px] text-amber-200 font-semibold">
-                    ⏰ Programado: {formatDateTime(rem.nextActionAt)}
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-amber-200 font-semibold mt-0.5">
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-black ${
+                        overdueDays > 0
+                          ? "bg-rose-500 text-white"
+                          : "bg-amber-400 text-slate-950"
+                      }`}
+                    >
+                      {overdueDays > 0
+                        ? `Vencido hace ${overdueDays} día${overdueDays === 1 ? "" : "s"}`
+                        : "Recordatorio HOY"}
+                    </span>
+                    <span>⏰ {formatDateTime(rem.nextActionAt)}</span>
                   </div>
                   {rem.notes && (
                     <div className="text-[11px] text-slate-300 italic truncate mt-0.5">
@@ -2563,7 +2646,8 @@ export default function Proyecto200Client({
                   </button>
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}
@@ -2737,10 +2821,15 @@ export default function Proyecto200Client({
                 {/* Tarjeta del Contacto Actual */}
                 <div className="bg-white rounded-3xl border-2 border-indigo-500/80 shadow-lg overflow-hidden">
                   <div className="bg-gradient-to-r from-indigo-600 to-slate-900 px-6 py-4 text-white flex flex-wrap items-center justify-between gap-3">
-                    <div className="flex items-center gap-2.5">
+                    <div className="flex flex-wrap items-center gap-2.5">
                       <span className="px-2.5 py-1 rounded-lg bg-amber-400 text-slate-950 text-xs font-black uppercase tracking-wider">
                         Prioridad #{activeQueue.indexOf(currentPilotoContact) + 1} ({currentPilotoContact.priorityScore} pts)
                       </span>
+                      {isFreshPriorityReferral(currentPilotoContact) && (
+                        <span className="px-2.5 py-1 rounded-lg bg-rose-500 text-white text-xs font-black uppercase tracking-wider">
+                          🔥 Referido Recién Llegado #1
+                        </span>
+                      )}
                       <span className="text-xs font-semibold text-indigo-100">
                         Siguiente Acción Inteligente Asignada
                       </span>
@@ -2752,15 +2841,27 @@ export default function Proyecto200Client({
                   </div>
 
                   <div className="p-6 space-y-6">
-                    {currentPilotoContact.status === "RECORDATORIO_PROGRAMADO" && (
-                      <div className="rounded-2xl bg-amber-50 border-2 border-amber-400 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    {currentPilotoContact.status === "RECORDATORIO_PROGRAMADO" && (() => {
+                      const overdueDays = getReminderOverdueDays(currentPilotoContact.nextActionAt);
+                      return (
+                      <div
+                        className={`rounded-2xl border-2 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
+                          overdueDays > 0
+                            ? "bg-rose-50 border-rose-400"
+                            : "bg-amber-50 border-amber-400"
+                        }`}
+                      >
                         <div className="flex items-start gap-2.5">
-                          <Bell className="h-5 w-5 text-amber-600 shrink-0 mt-0.5" />
-                          <div className="text-xs text-amber-950">
+                          <Bell
+                            className={`h-5 w-5 shrink-0 mt-0.5 ${
+                              overdueDays > 0 ? "text-rose-600" : "text-amber-600"
+                            }`}
+                          />
+                          <div className={`text-xs ${overdueDays > 0 ? "text-rose-950" : "text-amber-950"}`}>
                             <strong className="font-black block">
-                              🔔 RECORDATORIO PROGRAMADO PARA HOY (
-                              {formatDateTime(currentPilotoContact.nextActionAt)}
-                              )
+                              {overdueDays > 0
+                                ? `🔴 RECORDATORIO VENCIDO HACE ${overdueDays} DÍA${overdueDays === 1 ? "" : "S"} (${formatDateTime(currentPilotoContact.nextActionAt)})`
+                                : `🔔 RECORDATORIO PROGRAMADO PARA HOY (${formatDateTime(currentPilotoContact.nextActionAt)})`}
                             </strong>
                             <span>
                               Este prospecto te pidió que lo volvieras a buscar
@@ -2777,12 +2878,17 @@ export default function Proyecto200Client({
                               "NOTA"
                             )
                           }
-                          className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-black shrink-0 transition"
+                          className={`px-3 py-1.5 rounded-xl text-white text-xs font-black shrink-0 transition ${
+                            overdueDays > 0
+                              ? "bg-rose-600 hover:bg-rose-700"
+                              : "bg-amber-600 hover:bg-amber-700"
+                          }`}
                         >
                           📋 Ver Bitácora ({currentPilotoContact._count?.logs ?? currentPilotoContact.logs?.length ?? 0})
                         </button>
                       </div>
-                    )}
+                      );
+                    })()}
 
                     <div className="flex flex-col md:flex-row md:items-start justify-between gap-4">
                       <div className="space-y-1.5">
@@ -3158,6 +3264,20 @@ export default function Proyecto200Client({
                               className="w-full rounded-lg border border-emerald-300 bg-white px-2.5 py-1.5 text-xs font-bold"
                             />
                           </div>
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-bold text-emerald-900 mb-1">
+                            Notas y acuerdos de la sesión (opcional — texto libre):
+                          </label>
+                          <textarea
+                            rows={3}
+                            value={appointmentNotesInput}
+                            onChange={(e) =>
+                              setAppointmentNotesInput(e.target.value)
+                            }
+                            placeholder="Ej. Comentó que tiene 2 hijos pequeños; presentarle un VPL educativo o plan de retiro y revisar presupuesto familiar..."
+                            className="w-full rounded-lg border border-emerald-300 bg-white px-2.5 py-2 text-xs text-slate-900 focus:border-emerald-500 focus:outline-none"
+                          />
                         </div>
                         <button
                           type="button"
@@ -3710,7 +3830,9 @@ export default function Proyecto200Client({
                             )}
                             {isPast && (
                               <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 border border-rose-200 text-[10px] font-black">
-                                ⚠️ Fecha pasada
+                                {!isCita && getReminderOverdueDays(eventDateRaw) > 0
+                                  ? `⚠️ Vencido hace ${getReminderOverdueDays(eventDateRaw)} día${getReminderOverdueDays(eventDateRaw) === 1 ? "" : "s"}`
+                                  : "⚠️ Fecha pasada"}
                               </span>
                             )}
                           </div>
@@ -3736,8 +3858,9 @@ export default function Proyecto200Client({
                         </div>
 
                         {item.notes && (
-                          <div className="rounded-xl bg-amber-50/90 border border-amber-200 px-3 py-2 text-xs text-amber-950">
-                            <strong>Contexto / Acuerdo:</strong> {item.notes}
+                          <div className="rounded-xl bg-amber-50/90 border border-amber-200 px-3 py-2 text-xs text-amber-950 whitespace-pre-line">
+                            <strong className="block mb-0.5">Notas / Acuerdos de Sesión:</strong>
+                            {item.notes}
                           </div>
                         )}
                       </div>
@@ -3789,7 +3912,7 @@ export default function Proyecto200Client({
                           </a>
                         </div>
 
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           {isCita && (
                             <a
                               href="/adn"
@@ -3798,6 +3921,15 @@ export default function Proyecto200Client({
                               🩺 Iniciar ADN
                             </a>
                           )}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              openContactHistoryModal(item, "NOTA")
+                            }
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-black transition"
+                          >
+                            📝 Notas de Sesión
+                          </button>
                           <button
                             type="button"
                             onClick={() =>
@@ -3921,9 +4053,26 @@ export default function Proyecto200Client({
                         className="hover:bg-slate-50/80 transition"
                       >
                         <td className="py-3.5 px-4 whitespace-nowrap">
-                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 text-white text-xs font-black">
-                            {contact.priorityScore} pts
-                          </span>
+                          <div className="flex flex-col items-start gap-1">
+                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 text-white text-xs font-black">
+                              {contact.priorityScore} pts
+                            </span>
+                            {isFreshPriorityReferral(contact) && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-100 text-rose-800 border border-rose-200 text-[10px] font-black">
+                                🔥 Referido #1
+                              </span>
+                            )}
+                            {contact.status === "RECORDATORIO_PROGRAMADO" &&
+                              contact.nextActionAt &&
+                              new Date(contact.nextActionAt) <= new Date(new Date().setHours(23, 59, 59, 999)) && (() => {
+                                const overdueDays = getReminderOverdueDays(contact.nextActionAt);
+                                return (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-black">
+                                    ⏰ {overdueDays > 0 ? `Vencido (${overdueDays}d)` : "Recordatorio HOY"}
+                                  </span>
+                                );
+                              })()}
+                          </div>
                         </td>
 
                         <td className="py-3.5 px-4">
@@ -6280,17 +6429,19 @@ export default function Proyecto200Client({
                       {drawerMode === "RECORDATORIO"
                         ? "¿Por qué pidió que lo busques en esa fecha y qué debes recordar? *"
                         : drawerMode === "CITA"
-                        ? "Notas o acuerdos para la cita (opcional):"
-                        : "Escribe tu nota o comentario para la bitácora (¿Qué sucedió?): *"}
+                        ? "Notas y acuerdos específicos de la sesión (opcional — ej. hijos, VPL a presentar):"
+                        : "Notas de sesión o comentario en bitácora (ej. hijos, producto VPL, acuerdos): *"}
                     </label>
                     <textarea
-                      rows={2}
+                      rows={3}
                       value={drawerNoteInput}
                       onChange={(e) => setDrawerNoteInput(e.target.value)}
                       placeholder={
                         drawerMode === "RECORDATORIO"
                           ? "Ej. Me pidió llamarle en diciembre cuando reciba su aguinaldo y fondo de ahorro..."
-                          : "Ej. Platicamos hoy, está interesado en plan de retiro pero revisará presupuesto con su esposa..."
+                          : drawerMode === "CITA"
+                          ? "Ej. Tiene 2 hijos pequeños, quiere conocer un VPL educativo y revisar protección familiar..."
+                          : "Ej. En la sesión comentó que tiene hijos / le presentaré un VPL / revisar presupuesto la siguiente semana..."
                       }
                       className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:border-indigo-500 focus:outline-none"
                     />

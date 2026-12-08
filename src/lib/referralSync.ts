@@ -64,7 +64,7 @@ export async function syncReferralToProject200AndUnifiedBase(params: {
         closingProbability: 'MEDIA',
         classification: 'PROSPECTO',
         status: 'POR_CONTACTAR',
-        priorityScore: 53,
+        priorityScore: 100,
         source: params.source,
         referredByName,
         surveyReferralId: params.existingSurveyReferralId || null,

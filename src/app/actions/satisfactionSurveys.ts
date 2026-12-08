@@ -54,7 +54,12 @@ export async function createSatisfactionSurvey(input: CreateSurveyInput) {
         },
       });
 
-      const createdReferralIds: string[] = [];
+      const createdReferrals: Array<{
+        id: string;
+        fullName: string;
+        phone: string;
+        notes: string | null;
+      }> = [];
       if (validReferrals.length > 0) {
         for (const ref of validReferrals) {
           const createdRef = await tx.surveyReferral.create({
@@ -68,23 +73,47 @@ export async function createSatisfactionSurvey(input: CreateSurveyInput) {
               status: "NO_CONTACTADO",
               source: "ENCUESTA_SATISFACCION",
             },
-            select: { id: true },
+            select: { id: true, fullName: true, phone: true, notes: true },
           });
-          createdReferralIds.push(createdRef.id);
+          createdReferrals.push(createdRef);
         }
       }
 
-      return { survey, createdReferralIds };
+      return { survey, createdReferrals };
     });
 
+    let autoSyncedToProject200Count = 0;
+    for (const ref of txResult.createdReferrals) {
+      const cleanPhone = normalizePhone10(ref.phone);
+      if (cleanPhone.length === 10) {
+        try {
+          await syncReferralToProject200AndUnifiedBase({
+            userId: user.id,
+            agencyId: user.agencyId,
+            fullName: ref.fullName,
+            phone: cleanPhone,
+            notes: ref.notes,
+            referredByName: trimmedName,
+            source: "ENCUESTA_SATISFACCION",
+            existingSurveyReferralId: ref.id,
+          });
+          autoSyncedToProject200Count += 1;
+        } catch (syncError) {
+          console.error("Error auto-syncing survey referral to Proyecto 200:", syncError);
+        }
+      }
+    }
+
     revalidatePath("/encuesta-satisfaccion");
+    revalidatePath("/proyecto-200");
     revalidatePath("/admin");
 
     return {
       success: true,
       surveyId: txResult.survey.id,
-      savedReferralIds: txResult.createdReferralIds,
+      savedReferralIds: txResult.createdReferrals.map((r) => r.id),
       totalReferralsSaved: validReferrals.length,
+      autoSyncedToProject200Count,
     };
   } catch (error: any) {
     console.error("Error creating satisfaction survey:", error);
