@@ -9,6 +9,7 @@ import BibliotecaAdmin from "./BibliotecaAdmin"
 import AdminSatisfactionSurveys from "./AdminSatisfactionSurveys"
 import AdminProduccion from "./AdminProduccion"
 import { AdminPollManager } from "./AdminPollManager"
+import BulkUsersImportModal from "@/components/admin/BulkUsersImportModal"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "@/components/ui/accordion"
 import { Button } from "@/components/ui/button"
@@ -206,6 +207,7 @@ export default function AdminClient({ initialBootstrap }: { initialBootstrap?: a
   const [isSeatModalOpen, setSeatModalOpen] = useState(false);
   const [selectedExtraSeats, setSelectedExtraSeats] = useState<number>(1);
   const [isProcessingSeat, setProcessingSeat] = useState(false);
+  const [isBulkModalOpen, setIsBulkModalOpen] = useState(false);
 
   const getSeatTierPrice = (extraSeats: number) => {
     if (extraSeats <= 10) return 299;
@@ -2062,12 +2064,26 @@ export default function AdminClient({ initialBootstrap }: { initialBootstrap?: a
               {/* Form to create a new user credentials account */}
               <Card className="border shadow-sm bg-gradient-to-br from-white to-slate-50/30">
                 <CardHeader className="py-4 border-b bg-slate-50/50">
-                  <CardTitle className="text-sm font-black text-slate-700 uppercase tracking-wider flex items-center gap-1.5">
-                    <ShieldCheck className="h-4.5 w-4.5 text-teal-600 animate-pulse" /> Crear Cuenta de Usuario
-                  </CardTitle>
-                  <CardDescription className="text-xs">
-                    Crea credenciales oficiales (correo y contraseña) para permitir acceso a la plataforma.
-                  </CardDescription>
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <CardTitle className="text-sm font-black text-slate-700 uppercase tracking-wider flex items-center gap-1.5">
+                        <ShieldCheck className="h-4.5 w-4.5 text-teal-600 animate-pulse" /> Crear Cuenta de Usuario
+                      </CardTitle>
+                      <CardDescription className="text-xs mt-1">
+                        Crea credenciales oficiales (correo y contraseña) para permitir acceso a la plataforma.
+                      </CardDescription>
+                    </div>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setIsBulkModalOpen(true)}
+                      className="h-8 text-[11px] font-bold border-indigo-300 text-indigo-700 hover:bg-indigo-50 shrink-0"
+                    >
+                      <Upload className="h-3.5 w-3.5 mr-1.5" />
+                      Alta Masiva
+                    </Button>
+                  </div>
                 </CardHeader>
                 <CardContent className="p-5">
                   <form onSubmit={handleCreateAgentUser} className="space-y-4">
@@ -5910,6 +5926,16 @@ export default function AdminClient({ initialBootstrap }: { initialBootstrap?: a
         <div className="space-y-6 animate-in fade-in slide-in-from-bottom-4 duration-500">
           <AdminModulesSettings />
         </div>
+      )}
+
+      {currentUserData?.agency && (
+        <BulkUsersImportModal
+          open={isBulkModalOpen}
+          onClose={() => setIsBulkModalOpen(false)}
+          agency={currentUserData.agency}
+          existingUsers={usersList}
+          onCompleted={loadData}
+        />
       )}
 
     </div>

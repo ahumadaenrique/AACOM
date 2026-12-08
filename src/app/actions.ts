@@ -503,8 +503,11 @@ export async function getAdminBootstrapData() {
                 agency: {
                     select: {
                         id: true,
+                        name: true,
                         slug: true,
+                        maxAdmins: true,
                         purchasedSeats: true,
+                        allowLiteAgents: true,
                         quoterLifeCompany: true,
                         quoterEnableVPL: true,
                         quoterEnableVPLPPR: true,
@@ -537,8 +540,11 @@ export async function getAdminBootstrapData() {
                     where: { id: effectiveAgencyId },
                     select: {
                         id: true,
+                        name: true,
                         slug: true,
+                        maxAdmins: true,
                         purchasedSeats: true,
+                        allowLiteAgents: true,
                         quoterLifeCompany: true,
                         quoterEnableVPL: true,
                         quoterEnableVPLPPR: true,
@@ -1152,6 +1158,263 @@ export async function createAgentUser(data: { name: string; email: string; role:
     } catch (error: any) {
         console.error("Error creating agent user:", error);
         return { success: false, message: error.message || "Error al crear usuario del agente" };
+    }
+}
+
+export interface BulkCreateUserRowInput {
+    name: string;
+    email: string;
+    role: "AGENTE" | "ADMIN" | "AGENTE_LITE";
+    phone?: string;
+}
+
+export interface BulkCreateUserRowResult {
+    name: string;
+    email: string;
+    role: string;
+    status: "CREATED" | "SKIPPED" | "ERROR";
+    message: string;
+}
+
+export async function bulkCreateAgentUsers(input: {
+    expectedAgencyId: string;
+    defaultPassword: string;
+    syncToAgent?: boolean;
+    users: BulkCreateUserRowInput[];
+}) {
+    try {
+        const session = await auth();
+        if (!session?.user?.email) {
+            return { success: false, message: "No autenticado" };
+        }
+
+        enforceDemoSafety(session);
+
+        const currentUser = await prisma.user.findUnique({
+            where: { email: session.user.email },
+            select: { id: true, role: true, agencyId: true, active: true }
+        });
+
+        if (!currentUser || !currentUser.active || (currentUser.role !== "ADMIN" && currentUser.role !== "SUPER_ADMIN")) {
+            return { success: false, message: "Permisos insuficientes" };
+        }
+
+        const impersonateId =
+            currentUser.role === "SUPER_ADMIN" ? cookies().get("impersonateAgencyId")?.value : undefined;
+        const effectiveAgencyId = (impersonateId || session?.user?.agencyId || currentUser.agencyId) as string;
+
+        if (!effectiveAgencyId || effectiveAgencyId !== input.expectedAgencyId) {
+            return {
+                success: false,
+                message: "La promotoría activa cambió. Recarga la página y verifica la promotoría destino antes de continuar."
+            };
+        }
+
+        const targetAgency = await prisma.agency.findUnique({
+            where: { id: effectiveAgencyId },
+            select: {
+                id: true,
+                name: true,
+                slug: true,
+                active: true,
+                maxAdmins: true,
+                purchasedSeats: true,
+                allowLiteAgents: true
+            }
+        });
+
+        if (!targetAgency || !targetAgency.active) {
+            return { success: false, message: "La promotoría destino no existe o está inactiva." };
+        }
+
+        const cleanPassword = (input.defaultPassword || "").trim();
+        if (cleanPassword.length < 6) {
+            return { success: false, message: "La contraseña temporal debe tener al menos 6 caracteres." };
+        }
+
+        if (!Array.isArray(input.users) || input.users.length === 0 || input.users.length > 200) {
+            return { success: false, message: "Proporciona entre 1 y 200 usuarios válidos para importar." };
+        }
+
+        const hashedPassword = await bcrypt.hash(cleanPassword, 10);
+
+        const [activeAdminsCount, premiumUsersCount, liteUsersCount] = await Promise.all([
+            prisma.user.count({
+                where: { agencyId: effectiveAgencyId, role: "ADMIN", active: true }
+            }),
+            prisma.user.count({
+                where: {
+                    agencyId: effectiveAgencyId,
+                    active: true,
+                    role: { notIn: ["AGENTE_LITE", "REFERIDOR"] }
+                }
+            }),
+            prisma.user.count({
+                where: { agencyId: effectiveAgencyId, active: true, role: "AGENTE_LITE" }
+            })
+        ]);
+
+        const maxAllowedAdmins = targetAgency.maxAdmins || 2;
+        const usedSeats = premiumUsersCount + liteUsersCount * 0.2;
+        const seatLimit = ["aacom", "aacomsoft"].includes(targetAgency.slug || "")
+            ? Infinity
+            : 20 + (targetAgency.purchasedSeats || 0);
+
+        const uniqueCandidateEmails = Array.from(
+            new Set(
+                input.users
+                    .map((r) => (r.email || "").trim().toLowerCase())
+                    .filter((e) => Boolean(e))
+            )
+        );
+
+        const existingUsers =
+            uniqueCandidateEmails.length > 0
+                ? await prisma.user.findMany({
+                      where: {
+                          OR: uniqueCandidateEmails.map((e) => ({
+                              email: { equals: e, mode: "insensitive" }
+                          }))
+                      },
+                      select: { email: true }
+                  })
+                : [];
+
+        const existingEmailSet = new Set(existingUsers.map((u) => u.email.trim().toLowerCase()));
+
+        let created = 0;
+        let skipped = 0;
+        let errors = 0;
+        let createdAdmins = 0;
+        let addedSeats = 0;
+        const results: BulkCreateUserRowResult[] = [];
+        const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+        for (const row of input.users) {
+            const name = (row.name || "").trim();
+            const email = (row.email || "").trim().toLowerCase();
+            const role: "ADMIN" | "AGENTE_LITE" | "AGENTE" =
+                row.role === "ADMIN" ? "ADMIN" : row.role === "AGENTE_LITE" ? "AGENTE_LITE" : "AGENTE";
+            const phone = row.phone ? normalizePhoneForTwilio(row.phone) : null;
+
+            if (name.length < 2) {
+                errors += 1;
+                results.push({ name: row.name || "", email, role, status: "ERROR", message: "Nombre inválido (mínimo 2 caracteres)" });
+                continue;
+            }
+            if (!emailRegex.test(email)) {
+                errors += 1;
+                results.push({ name, email, role, status: "ERROR", message: "Correo electrónico inválido" });
+                continue;
+            }
+            if (role === "AGENTE_LITE" && !targetAgency.allowLiteAgents) {
+                errors += 1;
+                results.push({
+                    name,
+                    email,
+                    role,
+                    status: "ERROR",
+                    message: "Esta promotoría no tiene habilitados Agentes Limitados"
+                });
+                continue;
+            }
+            if (existingEmailSet.has(email)) {
+                skipped += 1;
+                results.push({ name, email, role, status: "SKIPPED", message: "Ya existe un usuario con este correo" });
+                continue;
+            }
+            if (role === "ADMIN" && activeAdminsCount + createdAdmins >= maxAllowedAdmins) {
+                errors += 1;
+                results.push({
+                    name,
+                    email,
+                    role,
+                    status: "ERROR",
+                    message: `Cupo máximo de administradores alcanzado (${maxAllowedAdmins}). Amplía maxAdmins en /agencias.`
+                });
+                continue;
+            }
+
+            const seatWeight = role === "AGENTE_LITE" ? 0.2 : 1;
+            if (usedSeats + addedSeats + seatWeight > seatLimit) {
+                errors += 1;
+                results.push({
+                    name,
+                    email,
+                    role,
+                    status: "ERROR",
+                    message: `Límite de asientos alcanzado (${seatLimit}).`
+                });
+                continue;
+            }
+
+            try {
+                await prisma.user.create({
+                    data: {
+                        name,
+                        email,
+                        role,
+                        agencyId: effectiveAgencyId,
+                        phone,
+                        active: true,
+                        password: hashedPassword,
+                        mustChangePassword: true
+                    }
+                });
+
+                existingEmailSet.add(email);
+                created += 1;
+                addedSeats += seatWeight;
+                if (role === "ADMIN") {
+                    createdAdmins += 1;
+                }
+
+                if (input.syncToAgent !== false) {
+                    try {
+                        const existingAgent = await prisma.agent.findUnique({
+                            where: { name_agencyId: { name, agencyId: effectiveAgencyId } }
+                        });
+                        if (!existingAgent) {
+                            await prisma.agent.create({
+                                data: { name, agencyId: effectiveAgencyId }
+                            });
+                        }
+                    } catch {
+                        // Sync to Cotizador Agent catalog is best-effort
+                    }
+                }
+
+                results.push({
+                    name,
+                    email,
+                    role,
+                    status: "CREATED",
+                    message: "Creado (cambio de contraseña obligatorio)"
+                });
+            } catch (rowErr: any) {
+                errors += 1;
+                results.push({
+                    name,
+                    email,
+                    role,
+                    status: "ERROR",
+                    message: rowErr?.message || "Error al guardar usuario"
+                });
+            }
+        }
+
+        revalidatePath("/admin");
+        revalidatePath("/agencias");
+
+        return {
+            success: true,
+            agencyName: targetAgency.name,
+            summary: { created, skipped, errors },
+            results
+        };
+    } catch (error: any) {
+        console.error("Error in bulkCreateAgentUsers:", error);
+        return { success: false, message: error.message || "Error en alta masiva de usuarios" };
     }
 }
 
@@ -3178,7 +3441,7 @@ export async function getCurrentUser() {
     try {
         const user = await prisma.user.findUnique({
             where: { email: session.user.email },
-            select: { id: true, name: true, email: true, role: true, agencyId: true, agency: { select: { id: true, slug: true, purchasedSeats: true, quoterLifeCompany: true, quoterEnableVPL: true, quoterEnableVPLPPR: true, quoterEnableUniversal: true, quoterEnableUniversalPPR: true, quoterShowAccumulatedPremium: true } } }
+            select: { id: true, name: true, email: true, role: true, agencyId: true, agency: { select: { id: true, name: true, slug: true, maxAdmins: true, purchasedSeats: true, allowLiteAgents: true, quoterLifeCompany: true, quoterEnableVPL: true, quoterEnableVPLPPR: true, quoterEnableUniversal: true, quoterEnableUniversalPPR: true, quoterShowAccumulatedPremium: true } } }
         });
         if (!user) {
             return { success: false, message: "Usuario no encontrado" };
@@ -3188,7 +3451,7 @@ export async function getCurrentUser() {
         if (effectiveAgencyId && effectiveAgencyId !== user.agencyId) {
             const impersonatedAgency = await prisma.agency.findUnique({
                 where: { id: effectiveAgencyId },
-                select: { id: true, slug: true, purchasedSeats: true, quoterLifeCompany: true, quoterEnableVPL: true, quoterEnableVPLPPR: true, quoterEnableUniversal: true, quoterEnableUniversalPPR: true, quoterShowAccumulatedPremium: true }
+                select: { id: true, name: true, slug: true, maxAdmins: true, purchasedSeats: true, allowLiteAgents: true, quoterLifeCompany: true, quoterEnableVPL: true, quoterEnableVPLPPR: true, quoterEnableUniversal: true, quoterEnableUniversalPPR: true, quoterShowAccumulatedPremium: true }
             });
             if (impersonatedAgency) {
                 return {
