@@ -8,6 +8,7 @@ import { useRouter } from "next/navigation";
 import { useToast } from "@/hooks/use-toast";
 import PolicyFormDialog from "./PolicyFormDialog";
 import PolicyReceiptsDialog from "./PolicyReceiptsDialog";
+import PolicyMovementsDialog from "./PolicyMovementsDialog";
 import {
   Dialog,
   DialogContent,
@@ -54,6 +55,7 @@ export default function PolicyActions({
   return (
     <div className="flex items-center justify-center gap-0.5">
       <PolicyReceiptsDialog policy={policy} />
+      <PolicyMovementsDialog policy={policy} />
 
       <PolicyFormDialog
         clientId={clientId || policy.clientId || ""}

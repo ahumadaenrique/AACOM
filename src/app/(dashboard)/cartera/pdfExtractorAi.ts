@@ -520,3 +520,138 @@ export async function extractPolicyWithGeminiFromPdfBase64(
   // Respaldo instantáneo local (descompresión FlateDecode + heurísticas de seguros México)
   return extractPolicyFromPdfBufferLocal(pdfBuffer, fileName);
 }
+
+const ALLOWED_MOVEMENT_TYPES = new Set([
+  "ENDOSO",
+  "PAGO_MENSUAL",
+  "MODIFICACION",
+  "REHABILITACION",
+  "CAMBIO_BENEFICIARIO",
+  "OTRO",
+]);
+
+const MOVEMENT_DATE_PROMPT = `Eres un analista de documentos de aseguradoras en México.
+Analiza este PDF de movimiento intervigencia de una póliza (endoso, comprobante/recibo de pago mensual, modificación, rehabilitación o cambio de beneficiario).
+Extrae únicamente este objeto JSON:
+{
+  "documentDate": "YYYY-MM-DD" o null (la fecha de emisión, aplicación, corte o pago más relevante impresa en el documento),
+  "movementType": "ENDOSO" | "PAGO_MENSUAL" | "MODIFICACION" | "REHABILITACION" | "CAMBIO_BENEFICIARIO" | "OTRO" | null,
+  "suggestedTitle": "Título breve de máximo 60 caracteres" o null
+}
+Devuelve únicamente JSON válido sin markdown.`;
+
+export async function extractMovementPdfDateWithGemini(
+  pdfBuffer: Buffer,
+  fileName: string = "movimiento.pdf"
+): Promise<{
+  documentDate: string | null;
+  movementType: string | null;
+  suggestedTitle: string | null;
+  source: "AI" | "PDF_TEXT" | null;
+}> {
+  const rawText = extractRawTextFromPdfBuffer(pdfBuffer);
+  const localDates = parseMexicanDatesFromText(rawText).filter((d) =>
+    /^\d{4}-\d{2}-\d{2}$/.test(d)
+  );
+
+  const apiKey = (
+    process.env.GEMINI_API_KEY ||
+    process.env.GOOGLE_GENERATIVE_AI_API_KEY ||
+    ""
+  )
+    .replace(/^["']|["']$/g, "")
+    .trim();
+
+  if (apiKey) {
+    const candidateModels = [
+      "gemini-3.5-flash-lite",
+      "gemini-3.8-flash",
+      "gemini-2.5-flash",
+    ];
+    const hasRichText = rawText.length > 120;
+    const parts = hasRichText
+      ? [
+          {
+            text: `${MOVEMENT_DATE_PROMPT}\n\nARCHIVO: ${fileName}\nTEXTO DEL DOCUMENTO:\n${rawText.slice(0, 20000)}`,
+          },
+        ]
+      : [
+          { text: MOVEMENT_DATE_PROMPT },
+          {
+            inline_data: {
+              mime_type: "application/pdf",
+              data: pdfBuffer
+                .subarray(0, 3.5 * 1024 * 1024)
+                .toString("base64"),
+            },
+          },
+        ];
+
+    for (const modelName of candidateModels) {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 8000);
+      try {
+        const response = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            signal: controller.signal,
+            body: JSON.stringify({
+              contents: [{ role: "user", parts }],
+              generationConfig: {
+                temperature: 0.1,
+                responseMimeType: "application/json",
+              },
+            }),
+          }
+        );
+        clearTimeout(timeoutId);
+        if (!response.ok) continue;
+
+        const json = await response.json();
+        const rawOut = json?.candidates?.[0]?.content?.parts?.[0]?.text || "";
+        if (!rawOut) continue;
+        const cleaned = rawOut
+          .replace(/^```json\s*/i, "")
+          .replace(/```\s*$/i, "")
+          .trim();
+        const parsed = JSON.parse(cleaned);
+
+        const aiDate =
+          typeof parsed?.documentDate === "string" &&
+          /^\d{4}-\d{2}-\d{2}$/.test(parsed.documentDate.trim())
+            ? parsed.documentDate.trim()
+            : null;
+        const aiType =
+          typeof parsed?.movementType === "string" &&
+          ALLOWED_MOVEMENT_TYPES.has(parsed.movementType.trim().toUpperCase())
+            ? parsed.movementType.trim().toUpperCase()
+            : null;
+        const aiTitle =
+          typeof parsed?.suggestedTitle === "string" &&
+          parsed.suggestedTitle.trim().length > 0
+            ? parsed.suggestedTitle.trim().slice(0, 80)
+            : null;
+
+        if (aiDate || aiType || aiTitle) {
+          return {
+            documentDate: aiDate || localDates[0] || null,
+            movementType: aiType,
+            suggestedTitle: aiTitle,
+            source: aiDate ? "AI" : localDates[0] ? "PDF_TEXT" : null,
+          };
+        }
+      } catch {
+        clearTimeout(timeoutId);
+      }
+    }
+  }
+
+  return {
+    documentDate: localDates[0] || null,
+    movementType: null,
+    suggestedTitle: null,
+    source: localDates[0] ? "PDF_TEXT" : null,
+  };
+}

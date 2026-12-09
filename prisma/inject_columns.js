@@ -1341,6 +1341,88 @@ async function injectColumns() {
       await client.query(`INSERT INTO "Setting" ("key", "value") VALUES ('proyecto_200_all_agencies_mandatory_v2', 'true') ON CONFLICT ("key") DO UPDATE SET "value" = 'true';`);
       console.log('Enabled allowProyecto200Module = true for all agencies.');
     }
+
+    await client.query(`
+      ALTER TABLE "Client" ADD COLUMN IF NOT EXISTS "personType" TEXT NOT NULL DEFAULT 'FISICA';
+
+      CREATE TABLE IF NOT EXISTS "Project200Proposal" (
+        "id" TEXT PRIMARY KEY,
+        "contactId" TEXT NOT NULL,
+        "userId" TEXT NOT NULL,
+        "agencyId" TEXT,
+        "title" TEXT NOT NULL,
+        "proposalKind" TEXT NOT NULL DEFAULT 'PRESENTADA',
+        "notes" TEXT,
+        "fileName" TEXT NOT NULL,
+        "fileUrl" TEXT NOT NULL,
+        "mimeType" TEXT NOT NULL DEFAULT 'application/pdf',
+        "originalSizeBytes" INTEGER,
+        "storedSizeBytes" INTEGER,
+        "uploadedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        CONSTRAINT "Project200Proposal_contactId_fkey" FOREIGN KEY ("contactId") REFERENCES "Project200Contact"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+        CONSTRAINT "Project200Proposal_userId_fkey" FOREIGN KEY ("userId") REFERENCES "User"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+        CONSTRAINT "Project200Proposal_agencyId_fkey" FOREIGN KEY ("agencyId") REFERENCES "Agency"("id") ON DELETE SET NULL ON UPDATE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS "Project200Proposal_contactId_idx" ON "Project200Proposal"("contactId");
+      CREATE INDEX IF NOT EXISTS "Project200Proposal_userId_idx" ON "Project200Proposal"("userId");
+      CREATE INDEX IF NOT EXISTS "Project200Proposal_agencyId_idx" ON "Project200Proposal"("agencyId");
+      CREATE INDEX IF NOT EXISTS "Project200Proposal_uploadedAt_idx" ON "Project200Proposal"("uploadedAt");
+
+      CREATE TABLE IF NOT EXISTS "PolicyMovement" (
+        "id" TEXT PRIMARY KEY,
+        "policyId" TEXT NOT NULL,
+        "userId" TEXT NOT NULL,
+        "agencyId" TEXT,
+        "movementType" TEXT NOT NULL DEFAULT 'ENDOSO',
+        "title" TEXT NOT NULL,
+        "notes" TEXT,
+        "documentDate" TIMESTAMP(3),
+        "documentDateSource" TEXT,
+        "fileName" TEXT NOT NULL,
+        "fileUrl" TEXT NOT NULL,
+        "mimeType" TEXT NOT NULL DEFAULT 'application/pdf',
+        "originalSizeBytes" INTEGER,
+        "storedSizeBytes" INTEGER,
+        "uploadedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        CONSTRAINT "PolicyMovement_policyId_fkey" FOREIGN KEY ("policyId") REFERENCES "Policy"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+        CONSTRAINT "PolicyMovement_userId_fkey" FOREIGN KEY ("userId") REFERENCES "User"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+        CONSTRAINT "PolicyMovement_agencyId_fkey" FOREIGN KEY ("agencyId") REFERENCES "Agency"("id") ON DELETE SET NULL ON UPDATE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS "PolicyMovement_policyId_idx" ON "PolicyMovement"("policyId");
+      CREATE INDEX IF NOT EXISTS "PolicyMovement_userId_idx" ON "PolicyMovement"("userId");
+      CREATE INDEX IF NOT EXISTS "PolicyMovement_agencyId_idx" ON "PolicyMovement"("agencyId");
+      CREATE INDEX IF NOT EXISTS "PolicyMovement_uploadedAt_idx" ON "PolicyMovement"("uploadedAt");
+      CREATE INDEX IF NOT EXISTS "PolicyMovement_documentDate_idx" ON "PolicyMovement"("documentDate");
+
+      CREATE TABLE IF NOT EXISTS "ClientComplianceDocument" (
+        "id" TEXT PRIMARY KEY,
+        "clientId" TEXT NOT NULL,
+        "userId" TEXT NOT NULL,
+        "agencyId" TEXT,
+        "personType" TEXT NOT NULL DEFAULT 'FISICA',
+        "category" TEXT NOT NULL,
+        "title" TEXT,
+        "notes" TEXT,
+        "documentDate" TIMESTAMP(3),
+        "fileName" TEXT NOT NULL,
+        "fileUrl" TEXT NOT NULL,
+        "mimeType" TEXT NOT NULL DEFAULT 'application/pdf',
+        "originalSizeBytes" INTEGER,
+        "storedSizeBytes" INTEGER,
+        "uploadedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        CONSTRAINT "ClientComplianceDocument_clientId_fkey" FOREIGN KEY ("clientId") REFERENCES "Client"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+        CONSTRAINT "ClientComplianceDocument_userId_fkey" FOREIGN KEY ("userId") REFERENCES "User"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+        CONSTRAINT "ClientComplianceDocument_agencyId_fkey" FOREIGN KEY ("agencyId") REFERENCES "Agency"("id") ON DELETE SET NULL ON UPDATE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS "ClientComplianceDocument_clientId_idx" ON "ClientComplianceDocument"("clientId");
+      CREATE INDEX IF NOT EXISTS "ClientComplianceDocument_userId_idx" ON "ClientComplianceDocument"("userId");
+      CREATE INDEX IF NOT EXISTS "ClientComplianceDocument_agencyId_idx" ON "ClientComplianceDocument"("agencyId");
+      CREATE INDEX IF NOT EXISTS "ClientComplianceDocument_category_idx" ON "ClientComplianceDocument"("category");
+      CREATE INDEX IF NOT EXISTS "ClientComplianceDocument_uploadedAt_idx" ON "ClientComplianceDocument"("uploadedAt");
+    `);
   } catch (error) {
     console.warn("⚠️  inject_columns: Could not connect to DB or columns may already exist. Continuing build...");
     console.warn(error.message || error);

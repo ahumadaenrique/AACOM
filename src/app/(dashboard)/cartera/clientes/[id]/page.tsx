@@ -40,6 +40,7 @@ import ClientFormDialog from "./ClientFormDialog";
 import ClientPortalManagerDialog from "./ClientPortalManagerDialog";
 import PolicyFormDialog from "./PolicyFormDialog";
 import PolicyActions from "./PolicyActions";
+import ClientArt492Panel from "./ClientArt492Panel";
 import {
   computePolicyCycleInfo,
   formatDateSafe,
@@ -88,6 +89,9 @@ export default async function ClienteDetalle({
           receipts: {
             orderBy: [{ policyYear: "asc" }, { receiptNumber: "asc" }],
           },
+          _count: {
+            select: { movements: true },
+          },
         },
         orderBy: { effectiveDate: "desc" },
       },
@@ -110,6 +114,9 @@ export default async function ClienteDetalle({
             sharedWithUser: { select: { id: true, name: true } },
             receipts: {
               orderBy: [{ policyYear: "asc" }, { receiptNumber: "asc" }],
+            },
+            _count: {
+              select: { movements: true },
             },
           },
           orderBy: { effectiveDate: "desc" },
@@ -674,6 +681,12 @@ export default async function ClienteDetalle({
           </CardContent>
         </Card>
       </div>
+
+      <ClientArt492Panel
+        clientId={client.id}
+        clientName={client.name}
+        initialPersonType={(client as any).personType}
+      />
     </div>
   );
 }

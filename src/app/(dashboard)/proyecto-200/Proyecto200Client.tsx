@@ -68,6 +68,7 @@ import {
   toggleProject200AgentTracking,
 } from "./actions";
 import { sendSurveyReferralToProject200 } from "@/app/actions/satisfactionSurveys";
+import ProspectProposalsPanel from "./ProspectProposalsPanel";
 
 interface Proyecto200ClientProps {
   currentUser: {
@@ -464,7 +465,7 @@ export default function Proyecto200Client({
   // Modal Expediente 360° y Bitácora Interactiva de Contacto
   const [historyContact, setHistoryContact] = useState<any | null>(null);
   const [drawerMode, setDrawerMode] = useState<
-    "NOTA" | "RECORDATORIO" | "CITA"
+    "NOTA" | "RECORDATORIO" | "CITA" | "PROPUESTAS"
   >("NOTA");
   const [drawerNoteInput, setDrawerNoteInput] = useState<string>("");
   const [drawerScheduledDate, setDrawerScheduledDate] = useState<string>(() =>
@@ -1825,7 +1826,7 @@ export default function Proyecto200Client({
   // Abrir Expediente 360° y Bitácora Interactiva de cualquier prospecto
   const openContactHistoryModal = (
     contact: any,
-    initialMode: "NOTA" | "RECORDATORIO" | "CITA" = "NOTA"
+    initialMode: "NOTA" | "RECORDATORIO" | "CITA" | "PROPUESTAS" = "NOTA"
   ) => {
     setHistoryContact(contact);
     setDrawerMode(initialMode);
@@ -1858,7 +1859,7 @@ export default function Proyecto200Client({
   // Guardar nota, recordatorio o cita directamente desde el Expediente 360° en el CRM
   const handleSaveDrawerAction = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!historyContact) return;
+    if (!historyContact || drawerMode === "PROPUESTAS") return;
 
     setSavingDrawerAction(true);
     try {
@@ -2937,6 +2938,18 @@ export default function Proyecto200Client({
                             <History className="h-3 w-3" /> Bitácora 360° (
                             {currentPilotoContact._count?.logs ?? currentPilotoContact.logs?.length ?? 0})
                           </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              openContactHistoryModal(
+                                currentPilotoContact,
+                                "PROPUESTAS"
+                              )
+                            }
+                            className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-bold bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 transition"
+                          >
+                            <FileText className="h-3 w-3" /> Propuestas
+                          </button>
                         </div>
 
                         <h2 className="text-2xl md:text-3xl font-black text-slate-900">
@@ -3929,6 +3942,15 @@ export default function Proyecto200Client({
                             className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-black transition"
                           >
                             📝 Notas de Sesión
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              openContactHistoryModal(item, "PROPUESTAS")
+                            }
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-900 border border-indigo-200 text-xs font-bold transition"
+                          >
+                            📄 Propuestas
                           </button>
                           <button
                             type="button"
@@ -6287,9 +6309,27 @@ export default function Proyecto200Client({
                     >
                       📅 Agendar Cita
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => setDrawerMode("PROPUESTAS")}
+                      className={`px-3 py-1 rounded-lg text-xs font-bold transition ${
+                        drawerMode === "PROPUESTAS"
+                          ? "bg-violet-600 text-white shadow-2xs"
+                          : "text-slate-700 hover:text-violet-900"
+                      }`}
+                    >
+                      📄 Propuestas
+                    </button>
                   </div>
                 </div>
 
+                {drawerMode === "PROPUESTAS" ? (
+                  <ProspectProposalsPanel
+                    contactId={historyContact.id}
+                    contactName={historyContact.fullName}
+                    onProposalAdded={() => refreshAllData()}
+                  />
+                ) : (
                 <form onSubmit={handleSaveDrawerAction} className="space-y-3">
                   {drawerMode === "RECORDATORIO" && (
                     <div className="space-y-2.5 p-3 rounded-xl bg-indigo-50/80 border border-indigo-200">
@@ -6469,6 +6509,7 @@ export default function Proyecto200Client({
                     </button>
                   </div>
                 </form>
+                )}
               </div>
 
               {/* Resumen de Notas Acumuladas */}

@@ -126,6 +126,9 @@ model Agency {
   domainSuggestions     AgencyDomainSuggestionCache[]
   emailMessages         AgencyEmailMessage[]
   clientPortalItems     ClientPortalItem[]
+  project200Proposals   Project200Proposal[]
+  policyMovements       PolicyMovement[]
+  clientComplianceDocuments ClientComplianceDocument[]
 
   @@index([referredById])
 }
@@ -235,6 +238,9 @@ model User {
   createdAcademyVideos AcademyVideo[]           @relation("UserCreatedAcademyVideos")
   project200Contacts   Project200Contact[]
   project200Logs       Project200Log[]
+  project200Proposals  Project200Proposal[]
+  policyMovements      PolicyMovement[]
+  clientComplianceDocuments ClientComplianceDocument[]
   assignedMailboxes    AgencyMailbox[]           @relation("UserAssignedMailboxes")
   formerEmailForwards  AgencyEmailForward[]      @relation("FormerAgentForwards")
 
@@ -301,7 +307,9 @@ model Client {
   portalEnabled         Boolean           @default(false)
   portalWelcomeNote     String?
   portalHiddenPolicyIds String?
+  personType            String            @default("FISICA")
   portalItems           ClientPortalItem[]
+  complianceDocuments   ClientComplianceDocument[]
 
   @@index([agencyId])
   @@index([userId])
@@ -350,6 +358,7 @@ model Policy {
   user                  User            @relation(fields: [userId], references: [id])
   sharedWithUser        User?           @relation("SharedPolicies", fields: [sharedWithUserId], references: [id], onDelete: SetNull)
   receipts              PolicyReceipt[]
+  movements             PolicyMovement[]
 
   @@index([agencyId])
   @@index([clientId])
@@ -1348,6 +1357,7 @@ model Project200Contact {
   user                   User            @relation(fields: [userId], references: [id], onDelete: Cascade)
   agency                 Agency?         @relation(fields: [agencyId], references: [id], onDelete: SetNull)
   logs                   Project200Log[]
+  proposals              Project200Proposal[]
 
   @@index([userId])
   @@index([agencyId])
@@ -1613,4 +1623,88 @@ model GrokbotSyncItem {
   @@index([agencyId, eventDateStr])
   @@index([agencyId, externalAgentCode, status])
   @@map("grokbot_sync_items")
+}
+
+model Project200Proposal {
+  id                String            @id @default(cuid())
+  contactId         String
+  userId            String
+  agencyId          String?
+  title             String
+  proposalKind      String            @default("PRESENTADA")
+  notes             String?
+  fileName          String
+  fileUrl           String
+  mimeType          String            @default("application/pdf")
+  originalSizeBytes Int?
+  storedSizeBytes   Int?
+  uploadedAt        DateTime          @default(now())
+  createdAt         DateTime          @default(now())
+
+  contact           Project200Contact @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  user              User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  agency            Agency?           @relation(fields: [agencyId], references: [id], onDelete: SetNull)
+
+  @@index([contactId])
+  @@index([userId])
+  @@index([agencyId])
+  @@index([uploadedAt])
+}
+
+model PolicyMovement {
+  id                 String    @id @default(cuid())
+  policyId           String
+  userId             String
+  agencyId           String?
+  movementType       String    @default("ENDOSO")
+  title              String
+  notes              String?
+  documentDate       DateTime?
+  documentDateSource String?
+  fileName           String
+  fileUrl            String
+  mimeType           String    @default("application/pdf")
+  originalSizeBytes  Int?
+  storedSizeBytes    Int?
+  uploadedAt         DateTime  @default(now())
+  createdAt          DateTime  @default(now())
+
+  policy             Policy    @relation(fields: [policyId], references: [id], onDelete: Cascade)
+  user               User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  agency             Agency?   @relation(fields: [agencyId], references: [id], onDelete: SetNull)
+
+  @@index([policyId])
+  @@index([userId])
+  @@index([agencyId])
+  @@index([uploadedAt])
+  @@index([documentDate])
+}
+
+model ClientComplianceDocument {
+  id                String    @id @default(cuid())
+  clientId          String
+  userId            String
+  agencyId          String?
+  personType        String    @default("FISICA")
+  category          String
+  title             String?
+  notes             String?
+  documentDate      DateTime?
+  fileName          String
+  fileUrl           String
+  mimeType          String    @default("application/pdf")
+  originalSizeBytes Int?
+  storedSizeBytes   Int?
+  uploadedAt        DateTime  @default(now())
+  createdAt         DateTime  @default(now())
+
+  client            Client    @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  user              User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  agency            Agency?   @relation(fields: [agencyId], references: [id], onDelete: SetNull)
+
+  @@index([clientId])
+  @@index([userId])
+  @@index([agencyId])
+  @@index([category])
+  @@index([uploadedAt])
 }
