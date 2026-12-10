@@ -274,7 +274,7 @@ export default async function ClienteDetalle({
               </CardDescription>
             </div>
             <div className="flex items-center gap-2">
-              <Link href="/herramientas">
+              <Link href="/adn">
                 <Button variant="outline" size="sm" className="h-8 text-xs">
                   <ClipboardList className="w-3.5 h-3.5 mr-1.5" />
                   ADN Financiero
