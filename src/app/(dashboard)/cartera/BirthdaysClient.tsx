@@ -21,7 +21,6 @@ import {
   Sparkles,
   User,
   CheckCircle2,
-  Bot,
   Edit3,
   Loader2,
   Target,
@@ -68,18 +67,16 @@ export default function BirthdaysClient({
   const [includeTipsProspects, setIncludeTipsProspects] =
     useState<boolean>(false);
   const [onlyMissingPhone, setOnlyMissingPhone] = useState<boolean>(false);
-  const [savingId, setSavingId] = useState<string | null>(null);
 
   // Modal de captura rápida de teléfono / configuración de mensaje
   const [modalClient, setModalClient] = useState<any | null>(null);
   const [modalPendingAction, setModalPendingAction] = useState<
-    "SEND_WHATSAPP" | "ENABLE_AUTO" | "EDIT_ONLY"
+    "SEND_WHATSAPP" | "EDIT_ONLY"
   >("EDIT_ONLY");
   const [modalReasonMissingPhone, setModalReasonMissingPhone] =
     useState<boolean>(false);
   const [phoneInput, setPhoneInput] = useState<string>("");
   const [customMessageInput, setCustomMessageInput] = useState<string>("");
-  const [autoEnableChecked, setAutoEnableChecked] = useState<boolean>(false);
   const [submittingModal, setSubmittingModal] = useState<boolean>(false);
 
   const { toast } = useToast();
@@ -150,7 +147,7 @@ export default function BirthdaysClient({
 
   const openQuickModal = (
     client: any,
-    pendingAction: "SEND_WHATSAPP" | "ENABLE_AUTO" | "EDIT_ONLY",
+    pendingAction: "SEND_WHATSAPP" | "EDIT_ONLY",
     missingPhoneWarning: boolean
   ) => {
     setModalClient(client);
@@ -158,11 +155,6 @@ export default function BirthdaysClient({
     setModalReasonMissingPhone(missingPhoneWarning);
     setPhoneInput(client.phone || "");
     setCustomMessageInput(client.birthdayCustomMessage || "");
-    setAutoEnableChecked(
-      pendingAction === "ENABLE_AUTO"
-        ? true
-        : Boolean(client.birthdayAutoWhatsApp)
-    );
   };
 
   const handleGreetClick = async (client: any) => {
@@ -208,73 +200,16 @@ export default function BirthdaysClient({
     }
   };
 
-  const handleToggleAutoWhatsApp = async (client: any) => {
-    const nextValue = !Boolean(client.birthdayAutoWhatsApp);
-    const cleanDigits = extractCleanPhoneDigits(client.phone);
-
-    if (nextValue && cleanDigits.length < 10) {
-      toast({
-        title: "Se requiere teléfono para automatizar",
-        description: `Captura primero el número de WhatsApp de ${client.name} para dejarlo programado para envíos automáticos futuros.`,
-        variant: "destructive",
-      });
-      openQuickModal(client, "ENABLE_AUTO", true);
-      return;
-    }
-
-    setSavingId(client.id);
-    try {
-      const res = await saveClientBirthdayWhatsAppConfig({
-        clientId: client.id,
-        birthdayAutoWhatsApp: nextValue,
-      });
-      if (!res.success) {
-        if (res.code === "MISSING_PHONE") {
-          openQuickModal(client, "ENABLE_AUTO", true);
-        }
-        toast({
-          title: "No se pudo actualizar",
-          description: res.error,
-          variant: "destructive",
-        });
-        return;
-      }
-
-      setLocalClients((prev) =>
-        prev.map((item) =>
-          item.id === client.id
-            ? { ...item, birthdayAutoWhatsApp: nextValue }
-            : item
-        )
-      );
-      toast({
-        title: nextValue
-          ? "Auto-WhatsApp activado para este cliente"
-          : "Auto-WhatsApp desactivado",
-        description: nextValue
-          ? "El cliente queda verificado y listo para futuras felicitaciones automáticas por WhatsApp."
-          : undefined,
-      });
-    } finally {
-      setSavingId(null);
-    }
-  };
-
   const handleSaveModal = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!modalClient) return;
 
     const cleanDigits = extractCleanPhoneDigits(phoneInput);
-    if (
-      (modalPendingAction === "SEND_WHATSAPP" ||
-        modalPendingAction === "ENABLE_AUTO" ||
-        autoEnableChecked) &&
-      cleanDigits.length < 10
-    ) {
+    if (modalPendingAction === "SEND_WHATSAPP" && cleanDigits.length < 10) {
       toast({
         title: "Número de WhatsApp inválido",
         description:
-          "Ingresa al menos 10 dígitos para poder felicitar o automatizar por WhatsApp.",
+          "Ingresa al menos 10 dígitos para poder felicitar por WhatsApp.",
         variant: "destructive",
       });
       return;
@@ -291,7 +226,6 @@ export default function BirthdaysClient({
         clientId: modalClient.id,
         phone: phoneInput.trim() || null,
         birthdayCustomMessage: customMessageInput.trim() || null,
-        birthdayAutoWhatsApp: autoEnableChecked,
         lastBirthdayGreetingYear: markGreetedYear,
       });
 
@@ -307,7 +241,6 @@ export default function BirthdaysClient({
       const updatedFields = {
         phone: phoneInput.trim() || null,
         birthdayCustomMessage: customMessageInput.trim() || null,
-        birthdayAutoWhatsApp: autoEnableChecked,
         lastBirthdayGreetingYear: markGreetedYear,
       };
 
@@ -333,8 +266,6 @@ export default function BirthdaysClient({
         description:
           modalPendingAction === "SEND_WHATSAPP"
             ? "Número guardado y felicitación lista en WhatsApp."
-            : autoEnableChecked
-            ? "Teléfono y automatización de cumpleaños listos para envíos futuros."
             : "Teléfono y mensaje de cumpleaños actualizados.",
       });
 
@@ -353,9 +284,8 @@ export default function BirthdaysClient({
             Próximos Cumpleaños de Clientes
           </h2>
           <p className="text-xs text-muted-foreground">
-            Felicita en 1 clic por WhatsApp hoy y marca qué clientes quedan
-            verificados con <strong>Auto-WhatsApp</strong> para automatizar sus
-            felicitaciones en el futuro.
+            Felicita en 1 clic desde tu WhatsApp personal con mensaje
+            prellenado, o captura teléfonos faltantes al instante.
           </p>
         </div>
 
@@ -412,7 +342,7 @@ export default function BirthdaysClient({
               Tienes <strong>{missingPhoneCount} cliente(s)</strong> con
               cumpleaños en los próximos {daysHorizon} días que{" "}
               <strong>no tienen número de WhatsApp registrado</strong>. Captura
-              su teléfono para felicitarlos y habilitar su automatización futura.
+              su teléfono para felicitarlos en 1 clic.
             </span>
           </div>
         </div>
@@ -460,7 +390,6 @@ export default function BirthdaysClient({
                 const hasPhone = cleanDigits.length >= 10;
                 const greetedThisYear =
                   client.lastBirthdayGreetingYear === currentYear;
-                const isAuto = Boolean(client.birthdayAutoWhatsApp);
                 const daysLeft = birthday.daysUntilBirthday;
 
                 return (
@@ -572,31 +501,6 @@ export default function BirthdaysClient({
                       <Button
                         type="button"
                         size="sm"
-                        variant={isAuto ? "default" : "outline"}
-                        disabled={savingId === client.id}
-                        onClick={() => handleToggleAutoWhatsApp(client)}
-                        className={
-                          isAuto
-                            ? "bg-indigo-600 hover:bg-indigo-700 text-white text-xs gap-1.5"
-                            : "text-xs gap-1.5"
-                        }
-                        title={
-                          isAuto
-                            ? "Cliente marcado para automatización futura de WhatsApp"
-                            : "Activar para dejar listo este cliente para envío automático futuro"
-                        }
-                      >
-                        {savingId === client.id ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        ) : (
-                          <Bot className="w-3.5 h-3.5" />
-                        )}
-                        {isAuto ? "Auto-WA Activo" : "Auto-WA (Futuro)"}
-                      </Button>
-
-                      <Button
-                        type="button"
-                        size="sm"
                         variant="outline"
                         onClick={() =>
                           openQuickModal(client, "EDIT_ONLY", !hasPhone)
@@ -664,8 +568,8 @@ export default function BirthdaysClient({
                 <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                 <span>
                   Este cliente aún no tiene teléfono registrado. Captura su
-                  número de WhatsApp (10 dígitos) para poder felicitarlo y
-                  dejarlo listo para automatización futura.
+                  número de WhatsApp (10 dígitos) para poder felicitarlo en 1
+                  clic.
                 </span>
               </div>
             )}
@@ -706,24 +610,6 @@ export default function BirthdaysClient({
                 con su nombre.
               </p>
             </div>
-
-            <label className="flex items-start gap-2.5 p-2.5 rounded-lg border bg-muted/30 cursor-pointer text-xs">
-              <input
-                type="checkbox"
-                checked={autoEnableChecked}
-                onChange={(e) => setAutoEnableChecked(e.target.checked)}
-                className="mt-0.5"
-              />
-              <span>
-                <strong className="block">
-                  Dejar activado para envío automático futuro (Auto-WhatsApp)
-                </strong>
-                <span className="text-muted-foreground">
-                  Prepara este cliente con teléfono validado para que reciba su
-                  felicitación automática en su próximo cumpleaños.
-                </span>
-              </span>
-            </label>
 
             <DialogFooter className="gap-2 sm:justify-end">
               <Button
