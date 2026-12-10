@@ -479,6 +479,72 @@ export async function updateClient(id: string, data: z.infer<typeof clientSchema
   return client;
 }
 
+export async function saveClientBirthdayWhatsAppConfig(input: {
+  clientId: string;
+  phone?: string | null;
+  birthdayAutoWhatsApp?: boolean;
+  birthdayCustomMessage?: string | null;
+  lastBirthdayGreetingYear?: number | null;
+}) {
+  const ctx = await getSessionContext();
+
+  const existing = await prisma.client.findFirst({
+    where: ctx.isAdmin
+      ? { id: input.clientId, agencyId: ctx.agencyId }
+      : { id: input.clientId, agencyId: ctx.agencyId, userId: ctx.userId },
+  });
+
+  if (!existing) {
+    return {
+      success: false as const,
+      code: "NOT_FOUND" as const,
+      error: "Cliente no encontrado o sin permisos.",
+    };
+  }
+
+  const nextPhone =
+    input.phone !== undefined ? input.phone?.trim() || null : existing.phone;
+  const cleanDigits = (nextPhone || "").replace(/\D/g, "");
+
+  if (input.birthdayAutoWhatsApp === true && cleanDigits.length < 10) {
+    return {
+      success: false as const,
+      code: "MISSING_PHONE" as const,
+      error:
+        "Necesitas capturar un número de WhatsApp válido (mínimo 10 dígitos) antes de activar la automatización.",
+    };
+  }
+
+  const updateData: Record<string, any> = {};
+  if (input.phone !== undefined) {
+    updateData.phone = nextPhone;
+  }
+  if (input.birthdayAutoWhatsApp !== undefined) {
+    updateData.birthdayAutoWhatsApp = Boolean(input.birthdayAutoWhatsApp);
+  }
+  if (input.birthdayCustomMessage !== undefined) {
+    updateData.birthdayCustomMessage =
+      input.birthdayCustomMessage?.trim() || null;
+  }
+  if (input.lastBirthdayGreetingYear !== undefined) {
+    updateData.lastBirthdayGreetingYear = input.lastBirthdayGreetingYear;
+  }
+
+  const updated = await prisma.client.update({
+    where: { id: existing.id },
+    data: updateData,
+  });
+
+  revalidatePath("/cartera");
+  revalidatePath("/cartera/clientes");
+  revalidatePath(`/cartera/clientes/${existing.id}`);
+
+  return {
+    success: true as const,
+    client: updated,
+  };
+}
+
 export async function deleteClient(id: string) {
   const ctx = await getSessionContext();
 

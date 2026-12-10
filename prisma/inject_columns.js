@@ -1422,6 +1422,10 @@ async function injectColumns() {
       CREATE INDEX IF NOT EXISTS "ClientComplianceDocument_agencyId_idx" ON "ClientComplianceDocument"("agencyId");
       CREATE INDEX IF NOT EXISTS "ClientComplianceDocument_category_idx" ON "ClientComplianceDocument"("category");
       CREATE INDEX IF NOT EXISTS "ClientComplianceDocument_uploadedAt_idx" ON "ClientComplianceDocument"("uploadedAt");
+
+      ALTER TABLE "Client" ADD COLUMN IF NOT EXISTS "birthdayAutoWhatsApp" BOOLEAN NOT NULL DEFAULT false;
+      ALTER TABLE "Client" ADD COLUMN IF NOT EXISTS "birthdayCustomMessage" TEXT;
+      ALTER TABLE "Client" ADD COLUMN IF NOT EXISTS "lastBirthdayGreetingYear" INTEGER;
     `);
   } catch (error) {
     console.warn("⚠️  inject_columns: Could not connect to DB or columns may already exist. Continuing build...");

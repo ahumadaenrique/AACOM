@@ -134,6 +134,100 @@ export function calculateClientAgeInfo(
   return { age, daysUntilBirthday };
 }
 
+export interface ClientBirthdayInfo {
+  age: number;
+  ageTurning: number;
+  daysUntilBirthday: number;
+  nextBirthdayDate: Date;
+  source: "BIRTH_DATE" | "RFC";
+}
+
+/**
+ * Resuelve el próximo cumpleaños de un cliente usando `birthDate` o, si falta,
+ * los 6 dígitos de nacimiento de un RFC mexicano de Persona Física (13 caracteres).
+ */
+export function resolveClientBirthdayInfo(
+  client: { birthDate?: Date | string | number | null; rfc?: string | null },
+  referenceDate: Date = new Date()
+): ClientBirthdayInfo | null {
+  let birthCal = toCalendarDateLocal(client.birthDate);
+  let source: "BIRTH_DATE" | "RFC" = "BIRTH_DATE";
+
+  if (!birthCal && client.rfc) {
+    const cleanRfc = String(client.rfc).trim().toUpperCase();
+    const m = cleanRfc.match(
+      /^[A-ZÑ&]{4}(\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])/
+    );
+    if (m) {
+      const yy = parseInt(m[1], 10);
+      const currentTwoDigitYear = referenceDate.getFullYear() % 100;
+      const yyyy = yy <= currentTwoDigitYear ? 2000 + yy : 1900 + yy;
+      const month = parseInt(m[2], 10) - 1;
+      const day = parseInt(m[3], 10);
+      const candidate = new Date(yyyy, month, day, 12, 0, 0);
+      if (
+        !isNaN(candidate.getTime()) &&
+        candidate.getMonth() === month &&
+        candidate.getDate() === day
+      ) {
+        birthCal = candidate;
+        source = "RFC";
+      }
+    }
+  }
+
+  if (!birthCal) return null;
+
+  const todayCal = new Date(
+    referenceDate.getFullYear(),
+    referenceDate.getMonth(),
+    referenceDate.getDate(),
+    12,
+    0,
+    0
+  );
+
+  let age = todayCal.getFullYear() - birthCal.getFullYear();
+  const monthDiff = todayCal.getMonth() - birthCal.getMonth();
+  if (
+    monthDiff < 0 ||
+    (monthDiff === 0 && todayCal.getDate() < birthCal.getDate())
+  ) {
+    age--;
+  }
+  if (age < 0 || age > 120) return null;
+
+  let nextBirthdayDate = new Date(
+    todayCal.getFullYear(),
+    birthCal.getMonth(),
+    birthCal.getDate(),
+    12,
+    0,
+    0
+  );
+  if (nextBirthdayDate.getTime() < todayCal.getTime()) {
+    nextBirthdayDate = new Date(
+      todayCal.getFullYear() + 1,
+      birthCal.getMonth(),
+      birthCal.getDate(),
+      12,
+      0,
+      0
+    );
+  }
+
+  const daysUntilBirthday = differenceInCalendarDays(nextBirthdayDate, todayCal);
+  const ageTurning = daysUntilBirthday === 0 ? age : age + 1;
+
+  return {
+    age,
+    ageTurning,
+    daysUntilBirthday,
+    nextBirthdayDate,
+    source,
+  };
+}
+
 export interface PolicyCycleInfo {
   isLongTerm: boolean;
   eventType: "ANIVERSARIO" | "RENOVACION";

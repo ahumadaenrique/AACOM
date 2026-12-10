@@ -21,7 +21,7 @@ export default async function CarteraDashboard() {
 
   const dbUser = await prisma.user.findUnique({
     where: { id: session.user.id },
-    select: { role: true, agencyId: true },
+    select: { name: true, role: true, agencyId: true },
   });
   let currentAgencyId = (session.user.agencyId || dbUser?.agencyId || "aacom") as string;
   if (dbUser?.role === "SUPER_ADMIN") {
@@ -77,6 +77,7 @@ export default async function CarteraDashboard() {
       where: clientsWhereClause,
       include: {
         policies: { where: { isArchived: false } },
+        user: { select: { name: true } },
       },
       orderBy: { name: "asc" },
     }),
@@ -175,6 +176,7 @@ export default async function CarteraDashboard() {
           clientsWithPolicies={clientsWithPolicies}
           adnDiagnostics={adnDiagnostics}
           isAdmin={isAdmin}
+          currentUserName={dbUser?.name || session.user.name || ""}
         />
       </div>
     </PremiumGuard>

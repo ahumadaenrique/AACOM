@@ -16,19 +16,27 @@ import {
   Building2,
   User,
   ArrowRight,
+  Cake,
 } from "lucide-react";
 import Link from "next/link";
 import CarteraTableClient from "./CarteraTableClient";
 import CobranzaReceiptsClient from "./CobranzaReceiptsClient";
 import CrossSellRadarClient from "./CrossSellRadarClient";
+import BirthdaysClient from "./BirthdaysClient";
 import {
   computeReceiptLiveStatus,
   formatDateSafe,
+  resolveClientBirthdayInfo,
   RAMO_LABELS,
 } from "./dateUtils";
 import { analyzeClientBlindaje } from "./protectionGapUtils";
 
-type WorkspaceTab = "POLIZAS" | "RECIBOS" | "ANIVERSARIOS" | "OPORTUNIDADES";
+type WorkspaceTab =
+  | "POLIZAS"
+  | "RECIBOS"
+  | "ANIVERSARIOS"
+  | "OPORTUNIDADES"
+  | "CUMPLEANOS";
 
 export default function CarteraWorkspaceTabs({
   policies,
@@ -41,6 +49,7 @@ export default function CarteraWorkspaceTabs({
   clientsWithPolicies,
   adnDiagnostics,
   isAdmin,
+  currentUserName,
 }: {
   policies: any[];
   activePolicies: any[];
@@ -52,6 +61,7 @@ export default function CarteraWorkspaceTabs({
   clientsWithPolicies: any[];
   adnDiagnostics: any[];
   isAdmin: boolean;
+  currentUserName?: string;
 }) {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("POLIZAS");
   const [daysHorizon, setDaysHorizon] = useState<number>(30);
@@ -113,6 +123,23 @@ export default function CarteraWorkspaceTabs({
     }
     return count;
   }, [clientsWithPolicies, adnDiagnostics]);
+
+  const { upcomingBirthdays30Count, birthdaysTodayCount } = useMemo(() => {
+    let total30 = 0;
+    let todayCount = 0;
+    for (const c of clientsWithPolicies) {
+      const info = resolveClientBirthdayInfo(c);
+      if (!info) continue;
+      if (info.daysUntilBirthday <= 30) {
+        total30++;
+        if (info.daysUntilBirthday === 0) todayCount++;
+      }
+    }
+    return {
+      upcomingBirthdays30Count: total30,
+      birthdaysTodayCount: todayCount,
+    };
+  }, [clientsWithPolicies]);
 
   return (
     <div className="space-y-6">
@@ -307,6 +334,27 @@ export default function CarteraWorkspaceTabs({
             className="ml-0.5 px-1.5 py-0 text-xs"
           >
             {crossSellCount}
+          </Badge>
+        </Button>
+
+        <Button
+          variant={activeTab === "CUMPLEANOS" ? "default" : "outline"}
+          onClick={() => setActiveTab("CUMPLEANOS")}
+          className="gap-2"
+        >
+          <Cake className="w-4 h-4 text-pink-500" />
+          Próximos Cumpleaños
+          <Badge
+            variant={
+              birthdaysTodayCount > 0
+                ? "destructive"
+                : activeTab === "CUMPLEANOS"
+                ? "secondary"
+                : "outline"
+            }
+            className="ml-0.5 px-1.5 py-0 text-xs"
+          >
+            {upcomingBirthdays30Count}
           </Badge>
         </Button>
       </div>
@@ -534,6 +582,14 @@ export default function CarteraWorkspaceTabs({
         <CrossSellRadarClient
           clients={clientsWithPolicies}
           adnDiagnostics={adnDiagnostics}
+        />
+      )}
+
+      {activeTab === "CUMPLEANOS" && (
+        <BirthdaysClient
+          clients={clientsWithPolicies}
+          isAdmin={isAdmin}
+          currentUserName={currentUserName}
         />
       )}
     </div>

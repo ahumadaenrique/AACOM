@@ -306,9 +306,12 @@ model Client {
   portalUserId          String?           @unique
   portalEnabled         Boolean           @default(false)
   portalWelcomeNote     String?
-  portalHiddenPolicyIds String?
-  personType            String            @default("FISICA")
-  portalItems           ClientPortalItem[]
+  portalHiddenPolicyIds    String?
+  personType               String                     @default("FISICA")
+  birthdayAutoWhatsApp     Boolean                    @default(false)
+  birthdayCustomMessage    String?
+  lastBirthdayGreetingYear Int?
+  portalItems              ClientPortalItem[]
   complianceDocuments   ClientComplianceDocument[]
 
   @@index([agencyId])
