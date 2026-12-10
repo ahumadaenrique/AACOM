@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Card,
   CardContent,
@@ -18,7 +18,7 @@ import {
   Download,
   Trash2,
   CheckCircle2,
-  AlertCircle,
+  FileText,
   Building2,
   User,
   Clock,
@@ -51,7 +51,6 @@ interface CategoryDef {
   key: string;
   label: string;
   description: string;
-  required: boolean;
 }
 
 const FISICA_CATEGORIES: CategoryDef[] = [
@@ -59,37 +58,31 @@ const FISICA_CATEGORIES: CategoryDef[] = [
     key: "ID_OFICIAL",
     label: "Identificación Oficial del Cliente",
     description: "INE / IFE vigente, Pasaporte o Cédula Profesional.",
-    required: true,
   },
   {
     key: "COMPROBANTE_DOMICILIO",
     label: "Comprobante de Domicilio",
     description: "Luz, agua, teléfono o estado de cuenta (antigüedad <= 3 meses).",
-    required: true,
   },
   {
     key: "CSF",
     label: "Constancia de Situación Fiscal (CSF)",
     description: "PDF actualizado emitido por el SAT.",
-    required: true,
   },
   {
     key: "CURP",
     label: "CURP",
     description: "Clave Única de Registro de Población.",
-    required: true,
   },
   {
     key: "RFC",
     label: "RFC",
     description: "Cédula de identificación fiscal / RFC.",
-    required: true,
   },
   {
     key: "OTRO_492",
     label: "Otros Documentos Art. 492",
     description: "Anexos PLD, entrevistas KYC u otros documentos adicionales.",
-    required: false,
   },
 ];
 
@@ -98,43 +91,36 @@ const MORAL_CATEGORIES: CategoryDef[] = [
     key: "ACTA_CONSTITUTIVA",
     label: "Acta Constitutiva",
     description: "Escritura pública de constitución y datos de inscripción RPC.",
-    required: true,
   },
   {
     key: "PODERES",
     label: "Poderes",
     description: "Escritura de poderes y facultades del representante legal.",
-    required: true,
   },
   {
     key: "ID_REPRESENTANTE_LEGAL",
     label: "Identificación Oficial del Representante Legal",
     description: "INE / Pasaporte vigente del apoderado legal.",
-    required: true,
   },
   {
     key: "CSF",
     label: "Constancia de Situación Fiscal (CSF)",
     description: "CSF de la Persona Moral emitida por el SAT.",
-    required: true,
   },
   {
     key: "COMPROBANTE_DOMICILIO",
     label: "Comprobante de Domicilio Fiscal",
     description: "Recibo de servicio del domicilio fiscal de la empresa.",
-    required: true,
   },
   {
     key: "RFC",
     label: "RFC",
     description: "Cédula de identificación fiscal de la empresa.",
-    required: true,
   },
   {
     key: "OTRO_492",
     label: "Otros Documentos Art. 492",
     description: "Estructura accionaria, cuestionario PLD u otros soportes.",
-    required: false,
   },
 ];
 
@@ -326,15 +312,6 @@ export default function ClientArt492Panel({
   const categories =
     personType === "MORAL" ? MORAL_CATEGORIES : FISICA_CATEGORIES;
 
-  const requiredCats = categories.filter((c) => c.required);
-  const completedRequiredCount = useMemo(
-    () =>
-      requiredCats.filter((c) =>
-        documents.some((d) => d.category === c.key)
-      ).length,
-    [requiredCats, documents]
-  );
-
   return (
     <Card className="border-indigo-500/20 shadow-xs">
       <CardHeader className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b bg-slate-50/60 dark:bg-slate-900/30">
@@ -347,18 +324,20 @@ export default function ClientArt492Panel({
             <Badge
               variant="outline"
               className={
-                completedRequiredCount === requiredCats.length
+                documents.length > 0
                   ? "bg-emerald-50 text-emerald-800 border-emerald-200"
-                  : "bg-amber-50 text-amber-800 border-amber-200"
+                  : "bg-slate-100 text-slate-600 border-slate-200"
               }
             >
-              {completedRequiredCount}/{requiredCats.length} obligatorios cargados
+              {documents.length > 0
+                ? `${documents.length} archivo(s) resguardado(s)`
+                : "Repositorio opcional"}
             </Badge>
           </div>
           <CardDescription>
-            Repositorio seguro de identificación para {clientName} (PDFs e
-            imágenes comprimidos automáticamente con acceso protegido por
-            promotoría).
+            Repositorio opcional y seguro de identificación para {clientName} (si
+            deseas resguardar aquí sus documentos, se comprimen automáticamente
+            con acceso protegido por promotoría).
           </CardDescription>
         </div>
 
@@ -418,7 +397,7 @@ export default function ClientArt492Panel({
                         {hasDocs ? (
                           <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
                         ) : (
-                          <AlertCircle className="h-4 w-4 text-amber-500 shrink-0" />
+                          <FileText className="h-4 w-4 text-slate-400 shrink-0" />
                         )}
                         <h4 className="text-sm font-semibold">{cat.label}</h4>
                       </div>
@@ -431,16 +410,10 @@ export default function ClientArt492Panel({
                       className={`text-[10px] shrink-0 ${
                         hasDocs
                           ? "bg-emerald-100 text-emerald-800 border-emerald-200"
-                          : cat.required
-                          ? "bg-amber-100 text-amber-800 border-amber-200"
-                          : "bg-slate-100 text-slate-700 border-slate-200"
+                          : "bg-slate-100 text-slate-600 border-slate-200"
                       }`}
                     >
-                      {hasDocs
-                        ? `${catDocs.length} archivo(s)`
-                        : cat.required
-                        ? "Pendiente"
-                        : "Opcional"}
+                      {hasDocs ? `${catDocs.length} archivo(s)` : "Opcional"}
                     </Badge>
                   </div>
 
@@ -536,7 +509,7 @@ export default function ClientArt492Panel({
                     <Button
                       type="button"
                       size="sm"
-                      variant={hasDocs ? "outline" : "default"}
+                      variant="outline"
                       disabled={isUploadingHere}
                       onClick={() => fileInputsRef.current[cat.key]?.click()}
                       className="shrink-0 text-xs"
