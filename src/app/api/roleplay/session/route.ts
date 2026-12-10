@@ -306,86 +306,103 @@ export async function POST(req: Request) {
       }
 
       try {
-        const patchResp = await fetch(`https://api.elevenlabs.io/v1/convai/agents/${agentId}`, {
-          method: 'PATCH',
-          headers: {
-            'xi-api-key': apiKey,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({
-            platform_settings: {
-              overrides: {
-                conversation_config_override: {
-                  tts: {
-                    voice_id: true,
-                    speed: true,
-                    stability: true,
-                    similarity_boost: true
-                  },
-                  agent: {
-                    first_message: true,
-                    language: true,
-                    prompt: {
-                      prompt: true,
-                      llm: true
-                    }
-                  }
-                }
-              }
-            },
-            conversation_config: {
-              conversation: {
-                max_duration_seconds: moduleId === 'adn' ? 1800 : moduleId === 'objeciones' ? 1500 : 600
-              },
-              agent: {
-                prompt: {
-                  prompt: scenario.systemPrompt,
-                  llm: 'gemini-3.8-flash',
-                  temperature: 0.35
-                },
-                first_message: scenario.firstMessage,
-                language: 'es',
-                max_duration_seconds: moduleId === 'adn' ? 1800 : moduleId === 'objeciones' ? 1500 : 600
-              },
-              tts: {
-                voice_id: scenario.prospecto.voiceId || defaultSafeVoice,
-                model_id: 'eleven_turbo_v2_5',
-                stability: 0.75,
-                similarity_boost: 0.85,
-                speed: 1.0,
-                optimize_streaming_latency: 2
-              }
-            }
-          })
-        });
-
-        if (!patchResp.ok) {
-          console.warn('[ElevenLabs] PATCH agent returned status', patchResp.status, '- retrying with safe fallback voice:', defaultSafeVoice);
-          scenario.prospecto.voiceId = defaultSafeVoice;
-          await fetch(`https://api.elevenlabs.io/v1/convai/agents/${agentId}`, {
+        // 3-tier PATCH fallback protection:
+        // Tier 1: requested voice + eleven_flash_v2_5 + gemini-3.8-flash
+        // Tier 2: safe voice + eleven_turbo_v2_5 + gemini-3.8-flash
+        // Tier 3: safe voice + eleven_turbo_v2_5 + gemini-2.5-flash
+        const patchElevenLabsAgent = async (payload: Record<string, any>) =>
+          fetch(`https://api.elevenlabs.io/v1/convai/agents/${agentId}`, {
             method: 'PATCH',
             headers: {
               'xi-api-key': apiKey,
               'Content-Type': 'application/json'
             },
-            body: JSON.stringify({
-              conversation_config: {
-                agent: {
-                  prompt: {
-                    prompt: scenario.systemPrompt,
-                    llm: 'gemini-3.8-flash',
-                    temperature: 0.35
-                  },
-                  first_message: scenario.firstMessage,
-                  language: 'es'
-                },
+            body: JSON.stringify(payload)
+          });
+
+        const buildConversationConfig = (
+          voiceId: string,
+          ttsModelId: 'eleven_flash_v2_5' | 'eleven_turbo_v2_5',
+          llmModel: 'gemini-3.8-flash' | 'gemini-2.5-flash'
+        ) => ({
+          conversation: {
+            max_duration_seconds: moduleId === 'adn' ? 1800 : moduleId === 'objeciones' ? 1500 : 600
+          },
+          agent: {
+            prompt: {
+              prompt: scenario.systemPrompt,
+              llm: llmModel,
+              temperature: 0.35
+            },
+            first_message: scenario.firstMessage,
+            language: 'es',
+            max_duration_seconds: moduleId === 'adn' ? 1800 : moduleId === 'objeciones' ? 1500 : 600
+          },
+          tts: {
+            voice_id: voiceId,
+            model_id: ttsModelId,
+            stability: 0.75,
+            similarity_boost: 0.85,
+            speed: 1.0,
+            optimize_streaming_latency: 2
+          }
+        });
+
+        const patchResp = await patchElevenLabsAgent({
+          platform_settings: {
+            overrides: {
+              conversation_config_override: {
                 tts: {
-                  voice_id: defaultSafeVoice,
-                  model_id: 'eleven_turbo_v2_5'
+                  voice_id: true,
+                  speed: true,
+                  stability: true,
+                  similarity_boost: true
+                },
+                agent: {
+                  first_message: true,
+                  language: true,
+                  prompt: {
+                    prompt: true,
+                    llm: true
+                  }
                 }
               }
-            })
-          }).catch(() => {});
+            }
+          },
+          conversation_config: buildConversationConfig(
+            scenario.prospecto.voiceId || defaultSafeVoice,
+            'eleven_flash_v2_5',
+            'gemini-3.8-flash'
+          )
+        });
+
+        if (!patchResp.ok) {
+          const err1 = await patchResp.text().catch(() => '');
+          console.warn(
+            `[ElevenLabs] Tier 1 PATCH failed (${patchResp.status}): ${err1.slice(0, 180)} — falling back to eleven_turbo_v2_5 + safe voice`
+          );
+          scenario.prospecto.voiceId = defaultSafeVoice;
+          const tier2Resp = await patchElevenLabsAgent({
+            conversation_config: buildConversationConfig(
+              defaultSafeVoice,
+              'eleven_turbo_v2_5',
+              'gemini-3.8-flash'
+            )
+          }).catch(() => null);
+
+          if (!tier2Resp || !tier2Resp.ok) {
+            const err2 = tier2Resp ? await tier2Resp.text().catch(() => '') : 'network error';
+            console.warn(
+              `[ElevenLabs] Tier 2 PATCH failed (${tier2Resp?.status ?? 'ERR'}): ${err2.slice(0, 180)} — falling back to gemini-2.5-flash`
+            );
+            await patchElevenLabsAgent({
+              conversation_config: buildConversationConfig(
+                defaultSafeVoice,
+                'eleven_turbo_v2_5',
+                'gemini-2.5-flash'
+              )
+            }).catch(() => {});
+          }
         }
 
         const resp = await fetch(

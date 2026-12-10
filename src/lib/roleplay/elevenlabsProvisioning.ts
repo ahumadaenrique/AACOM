@@ -72,51 +72,71 @@ export async function getOrProvisionAgencyAgent(agencyId: string, apiKey: string
     }
 
     // 2. Si no existe, crear automáticamente el agente Conversational AI en la cuenta del cliente
-    const createResp = await fetch('https://api.elevenlabs.io/v1/convai/agents/create', {
-      method: 'POST',
-      headers: {
-        'xi-api-key': cleanKey,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        name: `${agencyName} Academia PRO`,
-        platform_settings: {
-          overrides: {
-            conversation_config_override: {
-              tts: {
-                voice_id: true,
-                speed: true,
-                stability: true,
-                similarity_boost: true
-              },
-              agent: {
-                first_message: true,
-                language: true,
-                prompt: {
-                  prompt: true,
-                  llm: true
-                }
+    const buildCreatePayload = (
+      llmModel: 'gemini-3.8-flash' | 'gemini-2.5-flash',
+      ttsModelId: 'eleven_flash_v2_5' | 'eleven_turbo_v2_5'
+    ) => ({
+      name: `${agencyName} Academia PRO`,
+      platform_settings: {
+        overrides: {
+          conversation_config_override: {
+            tts: {
+              voice_id: true,
+              speed: true,
+              stability: true,
+              similarity_boost: true
+            },
+            agent: {
+              first_message: true,
+              language: true,
+              prompt: {
+                prompt: true,
+                llm: true
               }
             }
           }
-        },
-        conversation_config: {
-          agent: {
-            prompt: {
-              prompt: `Eres un prospecto mexicano participando en una sesión interactiva de entrenamiento comercial de ${agencyName}.`,
-              llm: 'gemini-3.8-flash',
-              temperature: 0.35
-            },
-            first_message: 'Hola, buenas tardes.',
-            language: 'es'
-          },
-          tts: {
-            model_id: 'eleven_turbo_v2_5',
-            voice_id: 'TNuNcwk4LzbPpi1XEANc'
-          }
         }
-      })
+      },
+      conversation_config: {
+        agent: {
+          prompt: {
+            prompt: `Eres un prospecto mexicano participando en una sesión interactiva de entrenamiento comercial de ${agencyName}.`,
+            llm: llmModel,
+            temperature: 0.35
+          },
+          first_message: 'Hola, buenas tardes.',
+          language: 'es'
+        },
+        tts: {
+          model_id: ttsModelId,
+          voice_id: 'TNuNcwk4LzbPpi1XEANc'
+        }
+      }
     });
+
+    const requestCreateAgent = (payload: Record<string, any>) =>
+      fetch('https://api.elevenlabs.io/v1/convai/agents/create', {
+        method: 'POST',
+        headers: {
+          'xi-api-key': cleanKey,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(payload)
+      });
+
+    let createResp = await requestCreateAgent(
+      buildCreatePayload('gemini-3.8-flash', 'eleven_flash_v2_5')
+    );
+
+    if (!createResp.ok) {
+      const primaryErr = await createResp.text().catch(() => '');
+      console.warn(
+        `[ElevenLabs] Primary agent creation failed (${createResp.status}): ${primaryErr.slice(0, 180)} — retrying with fallback models`
+      );
+      createResp = await requestCreateAgent(
+        buildCreatePayload('gemini-2.5-flash', 'eleven_turbo_v2_5')
+      );
+    }
 
     if (createResp.ok) {
       const createData = await createResp.json();

@@ -416,6 +416,62 @@ function buildGeminiGenerationConfig(
   };
 }
 
+function isOcrExtractionComplete(data: ExtractedPolicyData): boolean {
+  return Boolean(
+    data.policyNumber &&
+      data.contractor &&
+      Number(data.annualPremium) > 0
+  );
+}
+
+function mergeExtractedPolicyData(
+  preferred: ExtractedPolicyData,
+  fallback: ExtractedPolicyData
+): ExtractedPolicyData {
+  const isGenericObs = (obs: string) =>
+    !obs ||
+    obs.startsWith("Extraído con IA de ") ||
+    obs.startsWith("Carátula adjunta: ");
+
+  const mergedObservations =
+    !isGenericObs(preferred.observations) &&
+    (isGenericObs(fallback.observations) ||
+      preferred.observations.length >= fallback.observations.length)
+      ? preferred.observations
+      : !isGenericObs(fallback.observations)
+      ? fallback.observations
+      : preferred.observations || fallback.observations;
+
+  return {
+    policyNumber: preferred.policyNumber || fallback.policyNumber,
+    insuranceCompany: preferred.insuranceCompany || fallback.insuranceCompany,
+    product: preferred.product || fallback.product,
+    ramo: preferred.ramo || fallback.ramo,
+    subRamo: preferred.subRamo || fallback.subRamo,
+    vidaObjetivo: preferred.vidaObjetivo ?? fallback.vidaObjetivo,
+    tipoVigencia: preferred.tipoVigencia || fallback.tipoVigencia,
+    contractor: preferred.contractor || fallback.contractor,
+    contractorRfc: preferred.contractorRfc || fallback.contractorRfc,
+    contractorEmail: preferred.contractorEmail || fallback.contractorEmail,
+    contractorPhone: preferred.contractorPhone || fallback.contractorPhone,
+    insured: preferred.insured || fallback.insured,
+    insuredBirthDate: preferred.insuredBirthDate || fallback.insuredBirthDate,
+    effectiveDate: preferred.effectiveDate || fallback.effectiveDate,
+    renewalDate: preferred.renewalDate || fallback.renewalDate,
+    paymentMethod: preferred.paymentMethod || fallback.paymentMethod,
+    currency: preferred.currency || fallback.currency,
+    annualPremium:
+      Number(preferred.annualPremium) > 0
+        ? preferred.annualPremium
+        : fallback.annualPremium,
+    originalPremium:
+      preferred.originalPremium != null && Number(preferred.originalPremium) > 0
+        ? preferred.originalPremium
+        : fallback.originalPremium,
+    observations: mergedObservations,
+  };
+}
+
 export async function extractPolicyWithGeminiFromPdfBase64(
   base64Pdf: string,
   fileName: string = "poliza.pdf"
@@ -432,12 +488,13 @@ export async function extractPolicyWithGeminiFromPdfBase64(
     .replace(/^["']|["']$/g, "")
     .trim();
 
+  let bestExtraction: ExtractedPolicyData | null = null;
+
   if (apiKey) {
     const candidateModels = [
       "gemini-3.5-flash-lite",
       "gemini-3.8-flash",
       "gemini-2.5-flash",
-      "gemini-2.0-flash",
     ];
 
     let parts: Array<Record<string, any>>;
@@ -554,7 +611,7 @@ export async function extractPolicyWithGeminiFromPdfBase64(
           ? "PROTECCION"
           : null;
 
-        return {
+        const candidate: ExtractedPolicyData = {
           policyNumber: String(parsed.policyNumber || "").trim(),
           insuranceCompany: String(parsed.insuranceCompany || "").trim(),
           product: String(parsed.product || "").trim(),
@@ -597,6 +654,25 @@ export async function extractPolicyWithGeminiFromPdfBase64(
             parsed.observations || `Extraído con IA de ${fileName}`
           ).trim(),
         };
+
+        bestExtraction = bestExtraction
+          ? mergeExtractedPolicyData(candidate, bestExtraction)
+          : candidate;
+
+        if (isOcrExtractionComplete(bestExtraction)) {
+          return bestExtraction;
+        }
+
+        if (modelName === "gemini-3.5-flash-lite") {
+          if (totalBudgetDeadline - Date.now() > 5000) {
+            console.info(
+              "pdfExtractorAi: incomplete lite extraction, escalating to gemini-3.8-flash"
+            );
+            continue;
+          }
+        } else {
+          break;
+        }
       } catch (err: any) {
         console.warn(
           `pdfExtractorAi (${modelName}) error:`,
@@ -609,7 +685,13 @@ export async function extractPolicyWithGeminiFromPdfBase64(
   }
 
   // Respaldo instantáneo local (descompresión FlateDecode + heurísticas de seguros México)
-  return extractPolicyFromPdfBufferLocal(pdfBuffer, fileName);
+  const localData = extractPolicyFromPdfBufferLocal(pdfBuffer, fileName);
+  if (bestExtraction) {
+    return isOcrExtractionComplete(bestExtraction)
+      ? bestExtraction
+      : mergeExtractedPolicyData(bestExtraction, localData);
+  }
+  return localData;
 }
 
 const ALLOWED_MOVEMENT_TYPES = new Set([

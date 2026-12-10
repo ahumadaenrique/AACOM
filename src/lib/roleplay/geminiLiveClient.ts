@@ -4,6 +4,12 @@
  * realtime turn synchronization, and live conversational transcripts.
  */
 
+const GEMINI_LIVE_MODELS = [
+  'models/gemini-4-live',
+  'models/gemini-3.8-live'
+] as const;
+const SETUP_WATCHDOG_MS = 7000;
+
 export interface GeminiLiveSessionConfig {
   wsUrl: string;
   systemPrompt: string;
@@ -54,6 +60,9 @@ export class GeminiLiveSession {
   private isSetupComplete: boolean = false;
   private isIntentionallyClosed: boolean = false;
   private isListeningActive: boolean = false;
+  private modelCandidateIndex: number = 0;
+  private setupWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
+  private isSwitchingModel: boolean = false;
   private sessionId: string;
   private isMuted: boolean = false;
   private isAiSuppressed: boolean = false;
@@ -80,6 +89,8 @@ export class GeminiLiveSession {
     try {
       this.isIntentionallyClosed = false;
       this.isListeningActive = false;
+      this.modelCandidateIndex = 0;
+      this.isSwitchingModel = false;
 
       // 1. Initialize Web Audio Context for output playback
       const AudioCtxClass = window.AudioContext || (window as any).webkitAudioContext;
@@ -151,53 +162,8 @@ export class GeminiLiveSession {
         }
       }
 
-      // 2. Connect to Gemini Live WebSocket
-      this.ws = new WebSocket(this.config.wsUrl);
-
-      this.ws.onopen = () => {
-        this.isConnected = true;
-        // Step 1: Send setup frame FIRST, then wait for setupComplete before sending audio/input
-        this.sendSetupFrame();
-      };
-
-      this.ws.onmessage = (event) => {
-        this.handleServerMessage(event.data);
-      };
-
-      this.ws.onerror = (err) => {
-        console.error('[Gemini Live WS Error]', err);
-        if (this.config.onError && !this.isIntentionallyClosed) {
-          this.config.onError(err);
-        }
-      };
-
-      this.ws.onclose = (ev) => {
-        console.log('[Gemini Live WS Closed]', ev.code, ev.reason);
-        const wasReady = this.isSetupComplete;
-        this.isConnected = false;
-        this.isSetupComplete = false;
-
-        // Clean close or intentional user hangup
-        if (this.isIntentionallyClosed || ev.code === 1000) {
-          if (this.config.onDisconnect) this.config.onDisconnect();
-          return;
-        }
-
-        // If the call was already established and running, treat as disconnect
-        if (wasReady) {
-          if (this.config.onDisconnect) this.config.onDisconnect();
-          return;
-        }
-
-        // Only report an error if it closed prematurely before setupComplete
-        const msg = ev.reason || (ev.code === 1007 || ev.code === 1008
-          ? `API Key o permisos de Gemini no válidos (Código ${ev.code})`
-          : `La conexión con Gemini se cerró antes de iniciar (Código ${ev.code})`);
-
-        if (this.config.onError) {
-          this.config.onError(new Error(msg));
-        }
-      };
+      // 2. Connect to Gemini Live WebSocket (with automatic fallback between models)
+      this.connectWebSocket();
 
     } catch (err) {
       console.error('[Gemini Live start failed]', err);
@@ -207,14 +173,135 @@ export class GeminiLiveSession {
     }
   }
 
+  private clearSetupWatchdog(): void {
+    if (this.setupWatchdogTimer) {
+      clearTimeout(this.setupWatchdogTimer);
+      this.setupWatchdogTimer = null;
+    }
+  }
+
+  private tryFallbackModel(reason: string): boolean {
+    this.clearSetupWatchdog();
+    if (
+      this.isIntentionallyClosed ||
+      this.isSetupComplete ||
+      this.modelCandidateIndex + 1 >= GEMINI_LIVE_MODELS.length
+    ) {
+      return false;
+    }
+
+    const currentModel = GEMINI_LIVE_MODELS[this.modelCandidateIndex];
+    const nextModel = GEMINI_LIVE_MODELS[this.modelCandidateIndex + 1];
+    console.warn(
+      `[Gemini Live] Model ${currentModel} failed before setupComplete (${reason}). Falling back to ${nextModel}...`
+    );
+
+    this.isSwitchingModel = true;
+    const oldWs = this.ws;
+    this.ws = null;
+    if (oldWs) {
+      oldWs.onopen = null;
+      oldWs.onmessage = null;
+      oldWs.onerror = null;
+      oldWs.onclose = null;
+      try { oldWs.close(); } catch (_) {}
+    }
+
+    this.isConnected = false;
+    this.modelCandidateIndex += 1;
+    this.isSwitchingModel = false;
+    this.connectWebSocket();
+    return true;
+  }
+
+  private connectWebSocket(): void {
+    const activeModel = GEMINI_LIVE_MODELS[this.modelCandidateIndex];
+    const ws = new WebSocket(this.config.wsUrl);
+    this.ws = ws;
+
+    ws.onopen = () => {
+      if (this.ws !== ws || this.isIntentionallyClosed) return;
+      this.isConnected = true;
+      this.clearSetupWatchdog();
+      this.setupWatchdogTimer = setTimeout(() => {
+        if (!this.isSetupComplete && !this.isIntentionallyClosed) {
+          const switched = this.tryFallbackModel(`setup timeout on ${activeModel}`);
+          if (!switched && this.config.onError) {
+            this.config.onError(
+              new Error(`La conexión con ${activeModel} tardó demasiado en iniciar.`)
+            );
+          }
+        }
+      }, SETUP_WATCHDOG_MS);
+      // Step 1: Send setup frame FIRST, then wait for setupComplete before sending audio/input
+      this.sendSetupFrame();
+    };
+
+    ws.onmessage = (event) => {
+      if (this.ws !== ws) return;
+      this.handleServerMessage(event.data);
+    };
+
+    ws.onerror = (err) => {
+      if (this.ws !== ws || this.isSwitchingModel) return;
+      const canFallback =
+        !this.isSetupComplete &&
+        this.modelCandidateIndex + 1 < GEMINI_LIVE_MODELS.length;
+      if (canFallback) {
+        console.warn(`[Gemini Live WS Error on ${activeModel}, awaiting close/fallback]`, err);
+        return;
+      }
+      console.error('[Gemini Live WS Error]', err);
+      if (this.config.onError && !this.isIntentionallyClosed) {
+        this.config.onError(err);
+      }
+    };
+
+    ws.onclose = (ev) => {
+      if (this.ws !== ws || this.isSwitchingModel) return;
+      this.clearSetupWatchdog();
+      console.log(`[Gemini Live WS Closed] (${activeModel})`, ev.code, ev.reason);
+      const wasReady = this.isSetupComplete;
+      this.isConnected = false;
+      this.isSetupComplete = false;
+
+      // Clean close or intentional user hangup
+      if (this.isIntentionallyClosed || ev.code === 1000) {
+        if (this.config.onDisconnect) this.config.onDisconnect();
+        return;
+      }
+
+      // If the call was already established and running, treat as disconnect
+      if (wasReady) {
+        if (this.config.onDisconnect) this.config.onDisconnect();
+        return;
+      }
+
+      if (this.tryFallbackModel(`close ${ev.code}: ${ev.reason || 'no reason'}`)) {
+        return;
+      }
+
+      // Only report an error if all model candidates failed before setupComplete
+      const msg = ev.reason || (ev.code === 1007 || ev.code === 1008
+        ? `API Key o permisos de Gemini no válidos (Código ${ev.code})`
+        : `La conexión con Gemini se cerró antes de iniciar (Código ${ev.code})`);
+
+      if (this.config.onError) {
+        this.config.onError(new Error(msg));
+      }
+    };
+  }
+
   private sendSetupFrame(): void {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
 
     const voice = this.config.voiceName || 'Puck';
+    const modelName = GEMINI_LIVE_MODELS[this.modelCandidateIndex];
+    console.log(`[Gemini Live] Sending setup frame for ${modelName} (voice: ${voice})`);
 
     const setupPayload = {
       setup: {
-        model: 'models/gemini-3.8-live',
+        model: modelName,
         generationConfig: {
           responseModalities: ['AUDIO'],
           speechConfig: {
@@ -717,6 +804,10 @@ IMPORTANTE: Habla siempre en español de México con tono y modismos ejecutivos 
 
       // Check for errors
       if (json.error) {
+        const errText = JSON.stringify(json.error);
+        if (!this.isSetupComplete && this.tryFallbackModel(errText)) {
+          return;
+        }
         console.error('[Gemini Live Server Error]', json.error);
         if (this.config.onError && !this.isIntentionallyClosed) {
           this.config.onError(json.error);
@@ -726,7 +817,10 @@ IMPORTANTE: Habla siempre en español de México con tono y modismos ejecutivos 
 
       // 1. Setup complete handshake acknowledgment
       if (json.setupComplete) {
-        console.log('[Gemini Live] Setup complete acknowledged by server! Answering call...');
+        this.clearSetupWatchdog();
+        console.log(
+          `[Gemini Live] Setup complete acknowledged by server (${GEMINI_LIVE_MODELS[this.modelCandidateIndex]})! Answering call...`
+        );
         this.isSetupComplete = true;
 
         if (this.config.onConnect) {
@@ -973,6 +1067,7 @@ IMPORTANTE: Habla siempre en español de México con tono y modismos ejecutivos 
   public end(): void {
     this.isIntentionallyClosed = true;
     this.isListeningActive = false;
+    this.clearSetupWatchdog();
     this.stopAiAudioPlayback();
 
     // Clean up Call Recording resources

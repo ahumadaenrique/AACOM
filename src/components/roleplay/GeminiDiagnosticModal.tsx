@@ -136,7 +136,7 @@ export function GeminiDiagnosticModal({ isOpen, onClose }: GeminiDiagnosticModal
                 Prueba Integral de Conexión & Síntesis Vocal
               </h4>
               <p className="text-[11px] text-slate-400 mt-0.5">
-                Envía un turno de prueba al modelo <code className="text-indigo-300">gemini-3.8-live</code> y mide la respuesta de voz.
+                Envía un turno de prueba al modelo <code className="text-indigo-300">gemini-4-live</code> (con respaldo automático a <code className="text-indigo-300">gemini-3.8-live</code>) y mide la respuesta de voz.
               </p>
             </div>
             <button
@@ -217,9 +217,10 @@ export function GeminiDiagnosticModal({ isOpen, onClose }: GeminiDiagnosticModal
                 </div>
 
                 <div className="p-2.5 rounded-xl bg-slate-900/80 border border-slate-800">
-                  <span className="text-[10px] text-slate-400 block uppercase">Estado Motor</span>
-                  <span className="font-bold text-emerald-400">
-                    Bidi OK
+                  <span className="text-[10px] text-slate-400 block uppercase">Modelo Activo</span>
+                  <span className={`font-bold ${result.usedFallback ? 'text-amber-400' : 'text-emerald-400'}`}>
+                    {result.modelUsed ? result.modelUsed.replace('models/', '') : 'Bidi OK'}
+                    {result.usedFallback ? ' (Respaldo)' : ''}
                   </span>
                 </div>
               </div>
