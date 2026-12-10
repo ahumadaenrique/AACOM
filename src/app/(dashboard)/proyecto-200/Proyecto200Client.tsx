@@ -117,21 +117,43 @@ const OBJECTION_GUIDES = [
   },
 ];
 
+function toLocalDateInputValue(d: Date): string {
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+function toLocalTimeInputValue(d: Date): string {
+  const hh = String(d.getHours()).padStart(2, "0");
+  const min = String(d.getMinutes()).padStart(2, "0");
+  return `${hh}:${min}`;
+}
+
+function buildLocalScheduledIso(
+  dateStr?: string,
+  timeStr?: string
+): string | undefined {
+  if (!dateStr) return undefined;
+  const parsed = new Date(`${dateStr}T${timeStr || "10:00"}:00`);
+  return isNaN(parsed.getTime()) ? undefined : parsed.toISOString();
+}
+
 function computePresetDateString(
   preset: "1W" | "15D" | "NEXT_MONTH" | "DEC"
 ): string {
   const now = new Date();
   if (preset === "1W") {
     const d = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
-    return d.toISOString().split("T")[0];
+    return toLocalDateInputValue(d);
   }
   if (preset === "15D") {
     const d = new Date(now.getTime() + 15 * 24 * 60 * 60 * 1000);
-    return d.toISOString().split("T")[0];
+    return toLocalDateInputValue(d);
   }
   if (preset === "NEXT_MONTH") {
     const d = new Date(now.getFullYear(), now.getMonth() + 1, 2, 12, 0, 0);
-    return d.toISOString().split("T")[0];
+    return toLocalDateInputValue(d);
   }
   // DEC: 2 de diciembre del año en curso (o del siguiente si ya estamos en diciembre avanzado)
   const targetYear =
@@ -139,7 +161,7 @@ function computePresetDateString(
       ? now.getFullYear() + 1
       : now.getFullYear();
   const decDate = new Date(targetYear, 11, 2, 12, 0, 0);
-  return decDate.toISOString().split("T")[0];
+  return toLocalDateInputValue(decDate);
 }
 
 const COMMON_DISQUALIFICATION_REASONS = [
@@ -390,7 +412,7 @@ export default function Proyecto200Client({
   >(null);
   const [scheduledDate, setScheduledDate] = useState<string>(() => {
     const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000);
-    return tomorrow.toISOString().split("T")[0];
+    return toLocalDateInputValue(tomorrow);
   });
   const [scheduledTime, setScheduledTime] = useState<string>("17:00");
   const [appointmentNotesInput, setAppointmentNotesInput] = useState<string>("");
@@ -1746,21 +1768,24 @@ export default function Proyecto200Client({
 
     setSubmittingAction(true);
     try {
+      const targetDate =
+        actionType === "CITA_AGENDADA"
+          ? scheduledDate
+          : actionType === "RECORDATORIO_PROGRAMADO"
+          ? reminderDate
+          : undefined;
+      const targetTime =
+        actionType === "CITA_AGENDADA"
+          ? scheduledTime
+          : actionType === "RECORDATORIO_PROGRAMADO"
+          ? reminderTime
+          : undefined;
       const res = await recordGuidedProspectingAction({
         contactId: completedContactId,
         actionType,
-        scheduledDate:
-          actionType === "CITA_AGENDADA"
-            ? scheduledDate
-            : actionType === "RECORDATORIO_PROGRAMADO"
-            ? reminderDate
-            : undefined,
-        scheduledTime:
-          actionType === "CITA_AGENDADA"
-            ? scheduledTime
-            : actionType === "RECORDATORIO_PROGRAMADO"
-            ? reminderTime
-            : undefined,
+        scheduledDate: targetDate,
+        scheduledTime: targetTime,
+        scheduledAtIso: buildLocalScheduledIso(targetDate, targetTime),
         disqualificationReason:
           actionType === "DESCALIFICAR" ? finalDisqReason : undefined,
         notes:
@@ -1834,14 +1859,16 @@ export default function Proyecto200Client({
     if (contact.nextActionAt) {
       const d = new Date(contact.nextActionAt);
       if (!isNaN(d.getTime()) && d > new Date()) {
-        setDrawerScheduledDate(d.toISOString().split("T")[0]);
+        setDrawerScheduledDate(toLocalDateInputValue(d));
+        setDrawerScheduledTime(toLocalTimeInputValue(d));
       } else {
         setDrawerScheduledDate(computePresetDateString("15D"));
+        setDrawerScheduledTime("10:00");
       }
     } else {
       setDrawerScheduledDate(computePresetDateString("15D"));
+      setDrawerScheduledTime("10:00");
     }
-    setDrawerScheduledTime("10:00");
 
     if ((contact._count?.logs ?? 0) > (contact.logs?.length ?? 0)) {
       getProject200ContactLogs(contact.id)
@@ -1863,18 +1890,17 @@ export default function Proyecto200Client({
 
     setSavingDrawerAction(true);
     try {
+      const isScheduleMode =
+        drawerMode === "RECORDATORIO" || drawerMode === "CITA";
       const res = await addProject200ContactLogAndSchedule({
         contactId: historyContact.id,
         mode: drawerMode,
         notes: drawerNoteInput,
-        scheduledDate:
-          drawerMode === "RECORDATORIO" || drawerMode === "CITA"
-            ? drawerScheduledDate
-            : undefined,
-        scheduledTime:
-          drawerMode === "RECORDATORIO" || drawerMode === "CITA"
-            ? drawerScheduledTime
-            : undefined,
+        scheduledDate: isScheduleMode ? drawerScheduledDate : undefined,
+        scheduledTime: isScheduleMode ? drawerScheduledTime : undefined,
+        scheduledAtIso: isScheduleMode
+          ? buildLocalScheduledIso(drawerScheduledDate, drawerScheduledTime)
+          : undefined,
       });
 
       if (!res.success) {

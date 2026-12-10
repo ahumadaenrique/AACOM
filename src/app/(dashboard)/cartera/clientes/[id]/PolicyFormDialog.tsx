@@ -76,8 +76,10 @@ export default function PolicyFormDialog({
   const [open, setOpen] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [isExtractingPdf, setIsExtractingPdf] = useState(false);
+  const [extractStage, setExtractStage] = useState<"uploading" | "extracting">("extracting");
   const [extractedFileName, setExtractedFileName] = useState<string | null>(null);
   const pdfInputRef = useRef<HTMLInputElement>(null);
+  const extractAbortRef = useRef<AbortController | null>(null);
 
   const [isAdmin, setIsAdmin] = useState(false);
   const [currentUserId, setCurrentUserId] = useState("");
@@ -143,7 +145,13 @@ export default function PolicyFormDialog({
   });
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      extractAbortRef.current?.abort();
+      extractAbortRef.current = null;
+      setIsExtractingPdf(false);
+      setExtractStage("extracting");
+      return;
+    }
     let cancelled = false;
     const cls = classifyPolicyRamo(policy || { ramo: "VIDA_INDIVIDUAL" });
     setSelectedSubRamoKey(cls.subRamoKey);
@@ -232,7 +240,10 @@ export default function PolicyFormDialog({
     const file = e.target.files?.[0];
     if (!file) return;
 
-    if (file.type !== "application/pdf") {
+    const isPdf =
+      file.type === "application/pdf" ||
+      file.name.toLowerCase().endsWith(".pdf");
+    if (!isPdf) {
       toast({
         title: "Archivo inválido",
         description: "Selecciona un archivo PDF de carátula de póliza.",
@@ -241,9 +252,17 @@ export default function PolicyFormDialog({
       return;
     }
 
+    extractAbortRef.current?.abort();
+    const controller = new AbortController();
+    extractAbortRef.current = controller;
+
+    setExtractStage(file.size > 3.5 * 1024 * 1024 ? "uploading" : "extracting");
     setIsExtractingPdf(true);
     try {
-      const res = await uploadAndExtractPolicyPdfSmart(file);
+      const res = await uploadAndExtractPolicyPdfSmart(file, {
+        signal: controller.signal,
+        onStage: (stage) => setExtractStage(stage),
+      });
       const ext = res.extracted;
       const cls = classifyPolicyRamo({
         ramo: ext.ramo,
@@ -293,13 +312,19 @@ export default function PolicyFormDialog({
         }`,
       });
     } catch (err: any) {
+      if (err?.name === "AbortError" || controller.signal.aborted) {
+        return;
+      }
       toast({
         title: "Error al analizar PDF con IA",
-        description: err.message,
+        description: err?.message || "No se pudo analizar la carátula PDF.",
         variant: "destructive",
       });
     } finally {
-      setIsExtractingPdf(false);
+      if (extractAbortRef.current === controller) {
+        extractAbortRef.current = null;
+        setIsExtractingPdf(false);
+      }
       if (pdfInputRef.current) pdfInputRef.current.value = "";
     }
   };
@@ -429,7 +454,7 @@ export default function PolicyFormDialog({
             <input
               ref={pdfInputRef}
               type="file"
-              accept="application/pdf"
+              accept=".pdf,application/pdf"
               className="hidden"
               onChange={handlePdfAiUpload}
             />
@@ -444,7 +469,7 @@ export default function PolicyFormDialog({
               {isExtractingPdf ? (
                 <>
                   <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" />
-                  Leyendo PDF...
+                  {extractStage === "uploading" ? "Subiendo PDF..." : "Leyendo PDF..."}
                 </>
               ) : (
                 <>

@@ -108,6 +108,7 @@ export default function QuickPdfAiPolicyDialog({
   const [open, setOpen] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [isExtracting, setIsExtracting] = useState(false);
+  const [extractStage, setExtractStage] = useState<"uploading" | "extracting">("extracting");
   const [isSaving, setIsSaving] = useState(false);
   const [fileName, setFileName] = useState<string | null>(null);
   const [pdfUrl, setPdfUrl] = useState<string | null>(null);
@@ -123,6 +124,7 @@ export default function QuickPdfAiPolicyDialog({
   );
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const extractAbortRef = useRef<AbortController | null>(null);
   const { toast } = useToast();
   const router = useRouter();
 
@@ -152,6 +154,10 @@ export default function QuickPdfAiPolicyDialog({
   }, [open, defaultAgentId, targetAgencyId]);
 
   const resetDialogState = () => {
+    extractAbortRef.current?.abort();
+    extractAbortRef.current = null;
+    setIsExtracting(false);
+    setExtractStage("extracting");
     setFormState(getInitialFormState(defaultAgentId || currentUserId));
     setFileName(null);
     setPdfUrl(null);
@@ -205,7 +211,10 @@ export default function QuickPdfAiPolicyDialog({
     const file = e.target.files?.[0];
     if (!file) return;
 
-    if (file.type !== "application/pdf") {
+    const isPdf =
+      file.type === "application/pdf" ||
+      file.name.toLowerCase().endsWith(".pdf");
+    if (!isPdf) {
       toast({
         title: "Archivo no válido",
         description: "Por favor selecciona un archivo PDF de póliza.",
@@ -214,9 +223,17 @@ export default function QuickPdfAiPolicyDialog({
       return;
     }
 
+    extractAbortRef.current?.abort();
+    const controller = new AbortController();
+    extractAbortRef.current = controller;
+
+    setExtractStage(file.size > 3.5 * 1024 * 1024 ? "uploading" : "extracting");
     setIsExtracting(true);
     try {
-      const res = await uploadAndExtractPolicyPdfSmart(file);
+      const res = await uploadAndExtractPolicyPdfSmart(file, {
+        signal: controller.signal,
+        onStage: (stage) => setExtractStage(stage),
+      });
       const ext = res.extracted;
       setFileName(file.name);
       setPdfUrl(res.pdfUrl || null);
@@ -264,13 +281,19 @@ export default function QuickPdfAiPolicyDialog({
         description: "Verifica los datos y haz clic en Guardar Póliza.",
       });
     } catch (err: any) {
+      if (err?.name === "AbortError" || controller.signal.aborted) {
+        return;
+      }
       toast({
         title: "Error al leer carátula PDF",
-        description: err.message,
+        description: err?.message || "No se pudo analizar la carátula PDF.",
         variant: "destructive",
       });
     } finally {
-      setIsExtracting(false);
+      if (extractAbortRef.current === controller) {
+        extractAbortRef.current = null;
+        setIsExtracting(false);
+      }
       if (fileInputRef.current) fileInputRef.current.value = "";
     }
   };
@@ -494,21 +517,41 @@ export default function QuickPdfAiPolicyDialog({
           <input
             ref={fileInputRef}
             type="file"
-            accept="application/pdf"
+            accept=".pdf,application/pdf"
             className="hidden"
             onChange={handleFileChange}
           />
           {isExtracting ? (
-            <div className="flex items-center gap-3 py-1 w-full justify-center">
-              <Loader2 className="w-6 h-6 text-indigo-600 animate-spin" />
-              <div className="text-left">
-                <p className="text-sm font-medium">
-                  Leyendo carátula PDF con Gemini IA...
-                </p>
-                <p className="text-xs text-muted-foreground">
-                  Extrayendo cliente, ramo, vigencia, prima y aseguradora
-                </p>
+            <div className="flex items-center justify-between gap-3 py-1 w-full">
+              <div className="flex items-center gap-3">
+                <Loader2 className="w-6 h-6 text-indigo-600 animate-spin shrink-0" />
+                <div className="text-left">
+                  <p className="text-sm font-medium">
+                    {extractStage === "uploading"
+                      ? "Subiendo carátula PDF a la nube..."
+                      : "Leyendo carátula PDF con Gemini IA..."}
+                  </p>
+                  <p className="text-xs text-muted-foreground">
+                    {extractStage === "uploading"
+                      ? "Preparando archivo para lectura inteligente"
+                      : "Extrayendo cliente, ramo, vigencia, prima y aseguradora"}
+                  </p>
+                </div>
               </div>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  extractAbortRef.current?.abort();
+                  extractAbortRef.current = null;
+                  setIsExtracting(false);
+                  if (fileInputRef.current) fileInputRef.current.value = "";
+                }}
+                className="shrink-0"
+              >
+                Cancelar
+              </Button>
             </div>
           ) : fileName ? (
             <div className="flex items-center justify-between w-full gap-2">

@@ -355,6 +355,67 @@ export function extractPolicyFromPdfBufferLocal(
   };
 }
 
+async function extractFirstPagesPdfBuffer(
+  pdfBuffer: Buffer,
+  maxPages: number = 3
+): Promise<Buffer | null> {
+  try {
+    const { PDFDocument } = await import("pdf-lib");
+    const srcDoc = await PDFDocument.load(pdfBuffer, {
+      ignoreEncryption: true,
+      updateMetadata: false,
+    });
+    const totalPages = srcDoc.getPageCount();
+    if (totalPages === 0) return null;
+
+    const outDoc = await PDFDocument.create();
+    const pagesToCopy = Math.min(maxPages, totalPages);
+    const copied = await outDoc.copyPages(
+      srcDoc,
+      Array.from({ length: pagesToCopy }, (_, idx) => idx)
+    );
+    copied.forEach((p) => outDoc.addPage(p));
+    const saved = await outDoc.save({
+      useObjectStreams: true,
+      addDefaultPage: false,
+    });
+    return saved.byteLength > 0 ? Buffer.from(saved) : null;
+  } catch (err) {
+    console.warn("pdfExtractorAi: pdf-lib page extraction failed:", err);
+    return null;
+  }
+}
+
+function buildGeminiGenerationConfig(
+  modelName: string,
+  includeThinkingConfig: boolean
+) {
+  if (!includeThinkingConfig) {
+    return {
+      temperature: 0.1,
+      responseMimeType: "application/json",
+    };
+  }
+  if (modelName.startsWith("gemini-3")) {
+    return {
+      temperature: 0.1,
+      responseMimeType: "application/json",
+      thinkingConfig: { thinkingLevel: "LOW" },
+    };
+  }
+  if (modelName.startsWith("gemini-2.5")) {
+    return {
+      temperature: 0.1,
+      responseMimeType: "application/json",
+      thinkingConfig: { thinkingBudget: 0 },
+    };
+  }
+  return {
+    temperature: 0.1,
+    responseMimeType: "application/json",
+  };
+}
+
 export async function extractPolicyWithGeminiFromPdfBase64(
   base64Pdf: string,
   fileName: string = "poliza.pdf"
@@ -379,58 +440,83 @@ export async function extractPolicyWithGeminiFromPdfBase64(
       "gemini-2.0-flash",
     ];
 
-    const parts =
-      isLargePdf && extractedRawText.length > 100
-        ? [
-            {
-              text: `${EXTRACTION_PROMPT}\n\nARCHIVO: ${fileName}\nTEXTO EXTRAÍDO DE LA CARÁTULA DEL PDF:\n${extractedRawText.slice(0, 35000)}`,
-            },
-          ]
-        : [
-            { text: EXTRACTION_PROMPT },
-            {
-              inline_data: {
-                mime_type: "application/pdf",
-                data: isLargePdf
-                  ? pdfBuffer.subarray(0, 4 * 1024 * 1024).toString("base64")
-                  : base64Pdf,
-              },
-            },
-          ];
+    let parts: Array<Record<string, any>>;
+    if (isLargePdf && extractedRawText.length > 100) {
+      parts = [
+        {
+          text: `${EXTRACTION_PROMPT}\n\nARCHIVO: ${fileName}\nTEXTO EXTRAÍDO DE LA CARÁTULA DEL PDF:\n${extractedRawText.slice(0, 35000)}`,
+        },
+      ];
+    } else {
+      let pdfBase64ForGemini = base64Pdf;
+      if (isLargePdf) {
+        const compactBuf = await extractFirstPagesPdfBuffer(pdfBuffer, 3);
+        if (compactBuf && compactBuf.length <= 8 * 1024 * 1024) {
+          pdfBase64ForGemini = compactBuf.toString("base64");
+        }
+      }
+      parts = [
+        { text: EXTRACTION_PROMPT },
+        {
+          inline_data: {
+            mime_type: "application/pdf",
+            data: pdfBase64ForGemini,
+          },
+        },
+      ];
+    }
+
+    const totalBudgetDeadline = Date.now() + 40_000;
 
     for (const modelName of candidateModels) {
+      const remainingBudget = totalBudgetDeadline - Date.now();
+      if (remainingBudget <= 1500) {
+        console.warn("pdfExtractorAi: total AI budget exhausted, falling back to local parser.");
+        break;
+      }
+
+      const timeoutMs = Math.min(15_000, remainingBudget);
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 10000);
+      const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
       try {
-        const response = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`,
-          {
+        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`;
+        let response = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: controller.signal,
+          body: JSON.stringify({
+            contents: [{ role: "user", parts }],
+            generationConfig: buildGeminiGenerationConfig(modelName, true),
+          }),
+        });
+
+        if (response.status === 400) {
+          response = await fetch(endpoint, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             signal: controller.signal,
             body: JSON.stringify({
-              contents: [
-                {
-                  role: "user",
-                  parts,
-                },
-              ],
-              generationConfig: {
-                temperature: 0.1,
-                responseMimeType: "application/json",
-              },
+              contents: [{ role: "user", parts }],
+              generationConfig: buildGeminiGenerationConfig(modelName, false),
             }),
-          }
-        );
-        clearTimeout(timeoutId);
+          });
+        }
 
         if (!response.ok) {
+          const errSnippet = await response.text().catch(() => "");
+          console.warn(
+            `pdfExtractorAi (${modelName}) HTTP ${response.status}:`,
+            errSnippet.slice(0, 200)
+          );
           continue;
         }
 
         const json = await response.json();
         const rawText = json?.candidates?.[0]?.content?.parts?.[0]?.text || "";
-        if (!rawText) continue;
+        if (!rawText) {
+          console.warn(`pdfExtractorAi (${modelName}): empty candidate text`);
+          continue;
+        }
 
         const cleaned = rawText
           .replace(/^```json\s*/i, "")
@@ -511,7 +597,12 @@ export async function extractPolicyWithGeminiFromPdfBase64(
             parsed.observations || `Extraído con IA de ${fileName}`
           ).trim(),
         };
-      } catch {
+      } catch (err: any) {
+        console.warn(
+          `pdfExtractorAi (${modelName}) error:`,
+          err?.name === "AbortError" ? `Timeout after ${timeoutMs}ms` : err?.message || err
+        );
+      } finally {
         clearTimeout(timeoutId);
       }
     }

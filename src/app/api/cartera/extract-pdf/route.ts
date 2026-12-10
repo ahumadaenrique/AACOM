@@ -32,7 +32,14 @@ export async function POST(request: Request) {
       }
 
       // Descargar de servidor a servidor (sin límite de 4.5 MB de request entrante)
-      const fileRes = await fetch(pdfUrl);
+      const downloadController = new AbortController();
+      const downloadTimeout = setTimeout(() => downloadController.abort(), 15_000);
+      let fileRes: Response;
+      try {
+        fileRes = await fetch(pdfUrl, { signal: downloadController.signal });
+      } finally {
+        clearTimeout(downloadTimeout);
+      }
       if (!fileRes.ok) {
         throw new Error("No se pudo descargar el PDF almacenado para su lectura.");
       }
@@ -51,7 +58,7 @@ export async function POST(request: Request) {
       });
     }
 
-    // MODO 2: FormData directo (archivos <= 3.5 MB o fragmento de carátula optimizado)
+    // MODO 2: FormData directo (archivos <= 3.5 MB o carátula optimizada)
     const formData = await request.formData();
     const file = formData.get("file") as File | null;
     const preUploadedUrl = formData.get("pdfUrl") as string | null;
@@ -66,24 +73,41 @@ export async function POST(request: Request) {
     }
 
     const arrayBuffer = await file.arrayBuffer();
-    const base64Pdf = Buffer.from(arrayBuffer).toString("base64");
+    const fileBuffer = Buffer.from(arrayBuffer);
+    const base64Pdf = fileBuffer.toString("base64");
 
     const blobToken =
       process.env.BLOB_READ_WRITE_TOKEN ||
       process.env.BLOB_BIBLIOTECA_READ_WRITE_TOKEN ||
       "vercel_blob_rw_lXYhGKKGWTXJIQp0_j4iwqKaJJEy88BVAadlj42H1HNYn92";
 
+    const blobController = new AbortController();
+    const blobTimeout = setTimeout(() => blobController.abort(), 15_000);
     const uploadPromise = preUploadedUrl
       ? Promise.resolve({ url: preUploadedUrl })
-      : put(`policies/${session.user.id}/${Date.now()}-${originalFileName}`, file, {
-          access: "public",
-          token: blobToken,
-        });
+      : put(
+          `policies/${session.user.id}/${Date.now()}-${originalFileName}`,
+          fileBuffer,
+          {
+            access: "public",
+            contentType: "application/pdf",
+            token: blobToken,
+            abortSignal: blobController.signal,
+          }
+        ).finally(() => clearTimeout(blobTimeout));
 
     const [blobResult, extractResult] = await Promise.allSettled([
       uploadPromise,
       extractPolicyWithGeminiFromPdfBase64(base64Pdf, originalFileName),
     ]);
+
+    if (blobResult.status === "rejected") {
+      clearTimeout(blobTimeout);
+      console.warn(
+        "API /api/cartera/extract-pdf blob upload failed:",
+        blobResult.reason?.message || blobResult.reason
+      );
+    }
 
     const pdfUrl =
       preUploadedUrl ||

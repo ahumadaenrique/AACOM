@@ -93,16 +93,64 @@ function compareProject200Contacts<
   return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
 }
 
+const MEXICO_TZ = "America/Mexico_City";
+
+function getMexicoDateParts(date: Date = new Date()): {
+  year: string;
+  month: string;
+  day: string;
+} {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: MEXICO_TZ,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(date);
+
+  return {
+    year: parts.find((p) => p.type === "year")?.value || "2026",
+    month: parts.find((p) => p.type === "month")?.value || "01",
+    day: parts.find((p) => p.type === "day")?.value || "01",
+  };
+}
+
+function getMexicoDayBounds(referenceDate: Date = new Date()): {
+  startOfToday: Date;
+  endOfToday: Date;
+} {
+  const { year, month, day } = getMexicoDateParts(referenceDate);
+  return {
+    startOfToday: new Date(`${year}-${month}-${day}T00:00:00-06:00`),
+    endOfToday: new Date(`${year}-${month}-${day}T23:59:59.999-06:00`),
+  };
+}
+
+function parseScheduledDateTime(
+  scheduledDate?: string,
+  scheduledTime?: string,
+  scheduledAtIso?: string,
+  fallback: Date = new Date()
+): Date {
+  if (scheduledAtIso) {
+    const isoParsed = new Date(scheduledAtIso);
+    if (!isNaN(isoParsed.getTime())) {
+      return isoParsed;
+    }
+  }
+  if (!scheduledDate) return fallback;
+  const timeStr = scheduledTime || "10:00";
+  const parsed = new Date(`${scheduledDate}T${timeStr}:00-06:00`);
+  return isNaN(parsed.getTime()) ? fallback : parsed;
+}
+
 function appendFormattedNote(
   existingNotes: string | null | undefined,
   incomingNote?: string | null
 ): string | null {
   const trimmed = (incomingNote || "").trim();
   if (!trimmed) return existingNotes ?? null;
-  const now = new Date();
-  const dd = String(now.getDate()).padStart(2, "0");
-  const mm = String(now.getMonth() + 1).padStart(2, "0");
-  const stamped = `[${dd}/${mm}] ${trimmed}`;
+  const { day, month } = getMexicoDateParts(new Date());
+  const stamped = `[${day}/${month}] ${trimmed}`;
   if (!existingNotes || !existingNotes.trim()) {
     return stamped;
   }
@@ -459,8 +507,7 @@ export async function getProject200DashboardData() {
       (c) => c.status === "RECORDATORIO_PROGRAMADO"
     ).length;
 
-    const endOfToday = new Date();
-    endOfToday.setHours(23, 59, 59, 999);
+    const { endOfToday } = getMexicoDayBounds();
     const recordatoriosParaHoyCount = contacts.filter(
       (c) =>
         c.classification !== "DESCALIFICADO" &&
@@ -1081,6 +1128,7 @@ export async function recordGuidedProspectingAction(input: {
     | "DESCALIFICAR";
   scheduledDate?: string;
   scheduledTime?: string;
+  scheduledAtIso?: string;
   disqualificationReason?: string;
   notes?: string;
 }) {
@@ -1124,8 +1172,12 @@ export async function recordGuidedProspectingAction(input: {
           error: "Debes indicar el día y la hora de la cita agendada.",
         };
       }
-      const meetingDate = new Date(`${input.scheduledDate}T${input.scheduledTime}:00`);
-      scheduledMeetingAt = isNaN(meetingDate.getTime()) ? now : meetingDate;
+      scheduledMeetingAt = parseScheduledDateTime(
+        input.scheduledDate,
+        input.scheduledTime,
+        input.scheduledAtIso,
+        now
+      );
       nextStatus = "CITA_AGENDADA";
       nextActionAt = scheduledMeetingAt;
       outcomeText = `¡Cita Agendada! (${input.scheduledDate} a las ${input.scheduledTime})`;
@@ -1144,8 +1196,12 @@ export async function recordGuidedProspectingAction(input: {
         };
       }
       const timeStr = input.scheduledTime || "10:00";
-      const reminderDate = new Date(`${input.scheduledDate}T${timeStr}:00`);
-      nextActionAt = isNaN(reminderDate.getTime()) ? now : reminderDate;
+      nextActionAt = parseScheduledDateTime(
+        input.scheduledDate,
+        timeStr,
+        input.scheduledAtIso,
+        now
+      );
       nextStatus = "RECORDATORIO_PROGRAMADO";
       outcomeText = `⏰ Recordatorio programado para el ${input.scheduledDate} a las ${timeStr} hrs`;
     } else if (input.actionType === "NO_CONTESTO") {
@@ -1227,6 +1283,7 @@ export async function addProject200ContactLogAndSchedule(input: {
   notes?: string;
   scheduledDate?: string;
   scheduledTime?: string;
+  scheduledAtIso?: string;
 }) {
   try {
     const user = await getAuthenticatedUser();
@@ -1283,8 +1340,12 @@ export async function addProject200ContactLogAndSchedule(input: {
         };
       }
       const timeStr = input.scheduledTime || "10:00";
-      const reminderDate = new Date(`${input.scheduledDate}T${timeStr}:00`);
-      nextActionAt = isNaN(reminderDate.getTime()) ? now : reminderDate;
+      nextActionAt = parseScheduledDateTime(
+        input.scheduledDate,
+        timeStr,
+        input.scheduledAtIso,
+        now
+      );
       nextStatus = "RECORDATORIO_PROGRAMADO";
       actionType = "RECORDATORIO_PROGRAMADO";
       outcomeText = `⏰ Recordatorio programado para el ${input.scheduledDate} a las ${timeStr} hrs`;
@@ -1295,10 +1356,12 @@ export async function addProject200ContactLogAndSchedule(input: {
           error: "Indica la fecha y hora de la cita agendada.",
         };
       }
-      const meetingDate = new Date(
-        `${input.scheduledDate}T${input.scheduledTime}:00`
+      scheduledMeetingAt = parseScheduledDateTime(
+        input.scheduledDate,
+        input.scheduledTime,
+        input.scheduledAtIso,
+        now
       );
-      scheduledMeetingAt = isNaN(meetingDate.getTime()) ? now : meetingDate;
       nextActionAt = scheduledMeetingAt;
       nextStatus = "CITA_AGENDADA";
       actionType = "CITA_AGENDADA";
@@ -1384,12 +1447,10 @@ export async function getAdminProject200Analytics() {
     const effectiveAgencyId = user.agencyId || "aacom";
     const hiddenSettingKey = `proyecto200_hidden_agents_${effectiveAgencyId}`;
 
-    const startOfToday = new Date();
-    startOfToday.setHours(0, 0, 0, 0);
-
-    const startOf7DaysAgo = new Date();
-    startOf7DaysAgo.setDate(startOf7DaysAgo.getDate() - 7);
-    startOf7DaysAgo.setHours(0, 0, 0, 0);
+    const { startOfToday } = getMexicoDayBounds();
+    const startOf7DaysAgo = new Date(
+      startOfToday.getTime() - 7 * 24 * 60 * 60 * 1000
+    );
 
     const [
       agencyAgents,
@@ -1864,8 +1925,7 @@ export async function getProject200CrmContactsPage(params: {
       orderBy: [{ priorityScore: "desc" }, { createdAt: "desc" }],
     });
 
-    const endOfToday = new Date();
-    endOfToday.setHours(23, 59, 59, 999);
+    const { endOfToday } = getMexicoDayBounds();
     allMatchingContacts.sort((a, b) =>
       compareProject200Contacts(a, b, endOfToday)
     );
