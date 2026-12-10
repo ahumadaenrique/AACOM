@@ -321,7 +321,7 @@ model Client {
 
 model Policy {
   id                    String    @id @default(cuid())
-  policyNumber          String    @unique
+  policyNumber          String
   contractor            String?
   insured               String?
   paymentMethod         String?
@@ -363,6 +363,7 @@ model Policy {
   receipts              PolicyReceipt[]
   movements             PolicyMovement[]
 
+  @@unique([agencyId, policyNumber])
   @@index([agencyId])
   @@index([clientId])
   @@index([userId])

@@ -1426,6 +1426,22 @@ async function injectColumns() {
       ALTER TABLE "Client" ADD COLUMN IF NOT EXISTS "birthdayAutoWhatsApp" BOOLEAN NOT NULL DEFAULT false;
       ALTER TABLE "Client" ADD COLUMN IF NOT EXISTS "birthdayCustomMessage" TEXT;
       ALTER TABLE "Client" ADD COLUMN IF NOT EXISTS "lastBirthdayGreetingYear" INTEGER;
+
+      -- Multi-tenant composite unique index on Policy(agencyId, policyNumber) (Expand -> Backfill -> Contract)
+      UPDATE "Policy" p
+      SET "agencyId" = COALESCE(u."agencyId", 'aacom')
+      FROM "User" u
+      WHERE p."userId" = u."id" AND p."agencyId" IS NULL;
+
+      UPDATE "Policy"
+      SET "agencyId" = 'aacom'
+      WHERE "agencyId" IS NULL;
+
+      CREATE UNIQUE INDEX IF NOT EXISTS "Policy_agencyId_policyNumber_key"
+        ON "Policy"("agencyId", "policyNumber");
+
+      ALTER TABLE "Policy" DROP CONSTRAINT IF EXISTS "Policy_policyNumber_key";
+      DROP INDEX IF EXISTS "Policy_policyNumber_key";
     `);
   } catch (error) {
     console.warn("⚠️  inject_columns: Could not connect to DB or columns may already exist. Continuing build...");

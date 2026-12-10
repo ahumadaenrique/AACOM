@@ -1378,8 +1378,14 @@ async function applyNormalizedItemToDatabase(params: {
         updatedEmissionSnapshots: [],
       };
 
-      const existingPolicy = await tx.policy.findUnique({
-        where: { policyNumber: item.policyNumber },
+      const existingPolicy = await tx.policy.findFirst({
+        where: {
+          policyNumber: item.policyNumber,
+          OR: [
+            { agencyId },
+            { agencyId: null, user: { agencyId } },
+          ],
+        },
         include: {
           client: true,
           user: { select: { agencyId: true } },

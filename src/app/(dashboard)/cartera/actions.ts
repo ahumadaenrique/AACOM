@@ -14,6 +14,13 @@ import {
   canonicalCompanyName,
   resolveImportedRowRamo,
 } from "@/lib/ramosCatalog";
+import {
+  normalizePolicyNumberKey,
+  normalizePersonNameKey,
+  normalizeEmailKey,
+  findMatchingPolicyInList,
+  type PolicyLookupRecord,
+} from "@/lib/policyDedupe";
 import { z } from "zod";
 import { put, del } from "@vercel/blob";
 
@@ -607,6 +614,50 @@ async function resolveAgencyMemberId(agencyId: string, candidateId?: string | nu
   return user?.id || null;
 }
 
+async function findAgencyDuplicatePolicy(
+  agencyId: string,
+  policyNumber: string,
+  insuranceCompany?: string | null,
+  excludePolicyId?: string
+) {
+  const trimmed = String(policyNumber || "").trim();
+  if (!trimmed) return null;
+
+  const policies = await prisma.policy.findMany({
+    where: { agencyId },
+    select: {
+      id: true,
+      policyNumber: true,
+      insuranceCompany: true,
+      contractor: true,
+      userId: true,
+      pdfUrl: true,
+      annualPremium: true,
+      isArchived: true,
+      user: { select: { name: true, email: true } },
+    },
+  });
+
+  const lookupList: PolicyLookupRecord[] = policies.map((p) => ({
+    id: p.id,
+    policyNumber: p.policyNumber,
+    insuranceCompany: p.insuranceCompany,
+    contractor: p.contractor,
+    userId: p.userId,
+    ownerName: p.user?.name || p.user?.email || null,
+    pdfUrl: p.pdfUrl,
+    annualPremium: p.annualPremium,
+    isArchived: p.isArchived,
+  }));
+
+  return findMatchingPolicyInList(
+    lookupList,
+    trimmed,
+    insuranceCompany,
+    excludePolicyId
+  );
+}
+
 export async function createPolicy(
   data: z.infer<typeof policySchema>,
   targetAgencyId?: string
@@ -677,43 +728,70 @@ export async function createPolicy(
     ? canonicalCompanyName(parsed.insuranceCompany.trim())
     : null;
 
+  const duplicate = await findAgencyDuplicatePolicy(
+    ctx.agencyId,
+    parsed.policyNumber,
+    cleanCompany
+  );
+  if (duplicate) {
+    const ownerLabel = duplicate.match.ownerName || "un agente de tu promotoría";
+    if (duplicate.match.userId === ctx.userId || ctx.isAdmin) {
+      throw new Error(
+        `La póliza ${duplicate.match.policyNumber} ya existe en la cartera (${duplicate.matchType === "NORMALIZED" ? "coincidencia por folio normalizado" : "folio exacto"}, titular: ${ownerLabel}). Puedes editarla o adjuntarle su PDF directamente.`
+      );
+    }
+    throw new Error(
+      `La póliza ${duplicate.match.policyNumber} ya está registrada en tu promotoría a nombre de ${ownerLabel}. Solicita al administrador reasignarla o compartirla.`
+    );
+  }
+
   const adminApproved = await shouldAutoApproveForActor(ctx.agencyId, ctx.isAdmin);
   const isRenewal = Boolean(parsed.isRenewalCapture) || parsed.subStatus === "RENOVACION";
 
-  const policy = await prisma.policy.create({
-    data: {
-      agencyId: ctx.agencyId,
-      policyNumber: parsed.policyNumber.trim(),
-      clientId: parsed.clientId || null,
-      contractor: parsed.contractor?.trim() || null,
-      insured: parsed.insured?.trim() || null,
-      product: parsed.product?.trim() || null,
-      insuranceCompany: cleanCompany,
-      ramo,
-      subRamo,
-      vidaObjetivo,
-      tipoVigencia,
-      currency: parsed.currency || "MXN",
-      originalPremium: parsed.originalPremium ?? null,
-      status: parsed.status || "VIGENTE",
-      subStatus: isRenewal ? "RENOVACION" : (parsed.subStatus || null),
-      isRenewalCapture: isRenewal,
-      adminApproved,
-      sharedWithUserId: validSharedUserId,
-      sharedPercentage: validSharedPct,
-      effectiveDate: effectiveDateUTC,
-      renewalDate: renewalDateUTC,
-      anniversaryDay: annivDay,
-      anniversaryMonth: annivMonth,
-      annualPremium: parsed.annualPremium || 0,
-      paymentMethod: parsed.paymentMethod || "Anual",
-      approximateCommission: parsed.approximateCommission || 0,
-      approximateBonus: parsed.approximateBonus || 0,
-      observations: parsed.observations?.trim() || null,
-      pdfUrl: parsed.pdfUrl || null,
-      userId: ownerUserId,
-    },
-  });
+  let policy: Awaited<ReturnType<typeof prisma.policy.create>>;
+  try {
+    policy = await prisma.policy.create({
+      data: {
+        agencyId: ctx.agencyId,
+        policyNumber: parsed.policyNumber.trim(),
+        clientId: parsed.clientId || null,
+        contractor: parsed.contractor?.trim() || null,
+        insured: parsed.insured?.trim() || null,
+        product: parsed.product?.trim() || null,
+        insuranceCompany: cleanCompany,
+        ramo,
+        subRamo,
+        vidaObjetivo,
+        tipoVigencia,
+        currency: parsed.currency || "MXN",
+        originalPremium: parsed.originalPremium ?? null,
+        status: parsed.status || "VIGENTE",
+        subStatus: isRenewal ? "RENOVACION" : (parsed.subStatus || null),
+        isRenewalCapture: isRenewal,
+        adminApproved,
+        sharedWithUserId: validSharedUserId,
+        sharedPercentage: validSharedPct,
+        effectiveDate: effectiveDateUTC,
+        renewalDate: renewalDateUTC,
+        anniversaryDay: annivDay,
+        anniversaryMonth: annivMonth,
+        annualPremium: parsed.annualPremium || 0,
+        paymentMethod: parsed.paymentMethod || "Anual",
+        approximateCommission: parsed.approximateCommission || 0,
+        approximateBonus: parsed.approximateBonus || 0,
+        observations: parsed.observations?.trim() || null,
+        pdfUrl: parsed.pdfUrl || null,
+        userId: ownerUserId,
+      },
+    });
+  } catch (err: any) {
+    if (err?.code === "P2002") {
+      throw new Error(
+        `La póliza ${parsed.policyNumber.trim()} ya fue registrada en tu promotoría (posible envío duplicado simultáneo).`
+      );
+    }
+    throw err;
+  }
 
   // Generar recibos del ciclo actual SIN auto-marcar pagados si no fue confirmado
   await syncReceiptsForPolicy(policy, { autoMarkHistoricalPaid: false });
@@ -813,45 +891,72 @@ export async function updatePolicy(id: string, data: z.infer<typeof policySchema
     ? canonicalCompanyName(parsed.insuranceCompany.trim())
     : null;
 
+  if (
+    parsed.policyNumber.trim().toLowerCase() !==
+    existing.policyNumber.trim().toLowerCase()
+  ) {
+    const duplicate = await findAgencyDuplicatePolicy(
+      ctx.agencyId,
+      parsed.policyNumber,
+      cleanCompany,
+      id
+    );
+    if (duplicate) {
+      throw new Error(
+        `Ya existe otra póliza en tu promotoría con el número ${duplicate.match.policyNumber} (${duplicate.matchType === "NORMALIZED" ? "coincidencia por formato de folio" : "folio exacto"}).`
+      );
+    }
+  }
+
   const isRenewal = Boolean(parsed.isRenewalCapture) || parsed.subStatus === "RENOVACION";
 
-  const policy = await prisma.policy.update({
-    where: { id },
-    data: {
-      userId: nextOwnerUserId,
-      policyNumber: parsed.policyNumber.trim(),
-      clientId: parsed.clientId !== undefined ? (parsed.clientId || null) : existing.clientId,
-      contractor: parsed.contractor?.trim() || null,
-      insured: parsed.insured?.trim() || null,
-      product: parsed.product?.trim() || null,
-      insuranceCompany: cleanCompany,
-      ramo,
-      subRamo,
-      vidaObjetivo,
-      tipoVigencia,
-      currency: parsed.currency || existing.currency || "MXN",
-      originalPremium: parsed.originalPremium !== undefined ? parsed.originalPremium : existing.originalPremium,
-      status: parsed.status || existing.status || "VIGENTE",
-      subStatus: isRenewal
-        ? "RENOVACION"
-        : parsed.subStatus !== undefined
-        ? (parsed.subStatus || null)
-        : existing.subStatus,
-      isRenewalCapture: isRenewal,
-      sharedWithUserId: validSharedUserId,
-      sharedPercentage: validSharedPct,
-      effectiveDate: effectiveDateUTC,
-      renewalDate: renewalDateUTC,
-      anniversaryDay: annivDay,
-      anniversaryMonth: annivMonth,
-      annualPremium: parsed.annualPremium || 0,
-      paymentMethod: parsed.paymentMethod || null,
-      approximateCommission: parsed.approximateCommission ?? existing.approximateCommission ?? 0,
-      approximateBonus: parsed.approximateBonus ?? existing.approximateBonus ?? 0,
-      observations: parsed.observations?.trim() || null,
-      pdfUrl: parsed.pdfUrl !== undefined ? parsed.pdfUrl : existing.pdfUrl,
-    },
-  });
+  let policy: Awaited<ReturnType<typeof prisma.policy.update>>;
+  try {
+    policy = await prisma.policy.update({
+      where: { id },
+      data: {
+        userId: nextOwnerUserId,
+        policyNumber: parsed.policyNumber.trim(),
+        clientId: parsed.clientId !== undefined ? (parsed.clientId || null) : existing.clientId,
+        contractor: parsed.contractor?.trim() || null,
+        insured: parsed.insured?.trim() || null,
+        product: parsed.product?.trim() || null,
+        insuranceCompany: cleanCompany,
+        ramo,
+        subRamo,
+        vidaObjetivo,
+        tipoVigencia,
+        currency: parsed.currency || existing.currency || "MXN",
+        originalPremium: parsed.originalPremium !== undefined ? parsed.originalPremium : existing.originalPremium,
+        status: parsed.status || existing.status || "VIGENTE",
+        subStatus: isRenewal
+          ? "RENOVACION"
+          : parsed.subStatus !== undefined
+          ? (parsed.subStatus || null)
+          : existing.subStatus,
+        isRenewalCapture: isRenewal,
+        sharedWithUserId: validSharedUserId,
+        sharedPercentage: validSharedPct,
+        effectiveDate: effectiveDateUTC,
+        renewalDate: renewalDateUTC,
+        anniversaryDay: annivDay,
+        anniversaryMonth: annivMonth,
+        annualPremium: parsed.annualPremium || 0,
+        paymentMethod: parsed.paymentMethod || null,
+        approximateCommission: parsed.approximateCommission ?? existing.approximateCommission ?? 0,
+        approximateBonus: parsed.approximateBonus ?? existing.approximateBonus ?? 0,
+        observations: parsed.observations?.trim() || null,
+        pdfUrl: parsed.pdfUrl !== undefined ? parsed.pdfUrl : existing.pdfUrl,
+      },
+    });
+  } catch (err: any) {
+    if (err?.code === "P2002") {
+      throw new Error(
+        `Ya existe otra póliza en tu promotoría con el número ${parsed.policyNumber.trim()}.`
+      );
+    }
+    throw err;
+  }
 
   if (nextOwnerUserId !== existing.userId) {
     await prisma.policyReceipt.updateMany({
@@ -967,13 +1072,261 @@ export async function updatePolicyPdfUrl(id: string, pdfUrl: string | null) {
   }
 }
 
-export async function uploadPoliciesLayout(parsedData: any[]) {
+interface AgencyMemberEntry {
+  id: string;
+  name: string;
+  email: string;
+  role: string;
+}
+
+async function getAgencyMemberDirectory(agencyId: string) {
+  const members = await prisma.user.findMany({
+    where: {
+      agencyId,
+      active: true,
+      role: { in: ["AGENTE", "AGENTE_LITE", "ADMIN", "SUPER_ADMIN"] },
+    },
+    select: { id: true, name: true, email: true, role: true },
+    orderBy: [{ name: "asc" }, { email: "asc" }],
+  });
+
+  const validIds = new Set(members.map((m) => m.id));
+  const byId = new Map<string, AgencyMemberEntry>();
+  const byEmail = new Map<string, AgencyMemberEntry>();
+  const byName = new Map<string, AgencyMemberEntry>();
+
+  for (const m of members) {
+    const entry: AgencyMemberEntry = {
+      id: m.id,
+      name: m.name || m.email,
+      email: m.email,
+      role: m.role,
+    };
+    byId.set(entry.id, entry);
+    const emailKey = normalizeEmailKey(m.email);
+    if (emailKey) byEmail.set(emailKey, entry);
+    const nameKey = normalizePersonNameKey(m.name);
+    if (nameKey && !byName.has(nameKey)) {
+      byName.set(nameKey, entry);
+    }
+  }
+
+  return { members, validIds, byId, byEmail, byName };
+}
+
+function resolveImportRowAgent(
+  row: { ownerAgentId?: string | null; agentHint?: string | null },
+  ctx: { userId: string; isAdmin: boolean },
+  directory: Awaited<ReturnType<typeof getAgencyMemberDirectory>>,
+  defaultAgentId?: string | null
+): {
+  ownerAgentId: string;
+  ownerAgentName: string;
+  agentMatchStatus: "SELF" | "EXPLICIT" | "MATCHED_EMAIL" | "MATCHED_NAME" | "DEFAULT" | "UNMATCHED";
+} {
+  if (!ctx.isAdmin) {
+    const self = directory.byId.get(ctx.userId);
+    return {
+      ownerAgentId: ctx.userId,
+      ownerAgentName: self?.name || "Mi usuario",
+      agentMatchStatus: "SELF",
+    };
+  }
+
+  const safeDefaultId =
+    defaultAgentId && directory.validIds.has(defaultAgentId)
+      ? defaultAgentId
+      : ctx.userId;
+  const safeDefaultName = directory.byId.get(safeDefaultId)?.name || "Promotor / Admin";
+
+  if (row.ownerAgentId && directory.validIds.has(row.ownerAgentId)) {
+    const m = directory.byId.get(row.ownerAgentId)!;
+    return { ownerAgentId: m.id, ownerAgentName: m.name, agentMatchStatus: "EXPLICIT" };
+  }
+
+  const hint = String(row.agentHint || "").trim();
+  if (hint) {
+    const emailHit = directory.byEmail.get(normalizeEmailKey(hint));
+    if (emailHit) {
+      return {
+        ownerAgentId: emailHit.id,
+        ownerAgentName: emailHit.name,
+        agentMatchStatus: "MATCHED_EMAIL",
+      };
+    }
+
+    const nameKey = normalizePersonNameKey(hint);
+    if (nameKey) {
+      const exactNameHit = directory.byName.get(nameKey);
+      if (exactNameHit) {
+        return {
+          ownerAgentId: exactNameHit.id,
+          ownerAgentName: exactNameHit.name,
+          agentMatchStatus: "MATCHED_NAME",
+        };
+      }
+      // Partial token match only when unambiguous (single match)
+      const partialHits = Array.from(directory.byName.entries()).filter(
+        ([k]) => k.includes(nameKey) || nameKey.includes(k)
+      );
+      if (partialHits.length === 1) {
+        const hit = partialHits[0][1];
+        return {
+          ownerAgentId: hit.id,
+          ownerAgentName: hit.name,
+          agentMatchStatus: "MATCHED_NAME",
+        };
+      }
+    }
+
+    return {
+      ownerAgentId: safeDefaultId,
+      ownerAgentName: safeDefaultName,
+      agentMatchStatus: "UNMATCHED",
+    };
+  }
+
+  return {
+    ownerAgentId: safeDefaultId,
+    ownerAgentName: safeDefaultName,
+    agentMatchStatus: "DEFAULT",
+  };
+}
+
+export async function previewPoliciesImport(
+  rows: Array<{
+    policyNumber?: string;
+    clientName?: string;
+    insuranceCompany?: string;
+    agentHint?: string;
+    ownerAgentId?: string;
+  }>,
+  options?: {
+    defaultAgentId?: string;
+    targetAgencyId?: string;
+  }
+) {
+  const ctx = await getSessionContext(options?.targetAgencyId);
+  const directory = await getAgencyMemberDirectory(ctx.agencyId);
+
+  const existingPolicies = await prisma.policy.findMany({
+    where: { agencyId: ctx.agencyId },
+    select: {
+      id: true,
+      policyNumber: true,
+      insuranceCompany: true,
+      contractor: true,
+      userId: true,
+      pdfUrl: true,
+      annualPremium: true,
+      isArchived: true,
+      user: { select: { name: true, email: true } },
+    },
+  });
+
+  const dbLookup: PolicyLookupRecord[] = existingPolicies.map((p) => ({
+    id: p.id,
+    policyNumber: p.policyNumber,
+    insuranceCompany: p.insuranceCompany,
+    contractor: p.contractor,
+    userId: p.userId,
+    ownerName: p.user?.name || p.user?.email || null,
+    pdfUrl: p.pdfUrl,
+    annualPremium: p.annualPremium,
+    isArchived: p.isArchived,
+  }));
+
+  const seenBatchLookup: PolicyLookupRecord[] = [];
+
+  const results = rows.map((row, idx) => {
+    const pNum = String(row.policyNumber || "").trim();
+    const company = row.insuranceCompany ? canonicalCompanyName(String(row.insuranceCompany).trim()) : null;
+    const resolvedAgent = resolveImportRowAgent(
+      row,
+      ctx,
+      directory,
+      options?.defaultAgentId
+    );
+
+    const dbMatch = pNum ? findMatchingPolicyInList(dbLookup, pNum, company) : null;
+    const inFileMatch =
+      !dbMatch && pNum ? findMatchingPolicyInList(seenBatchLookup, pNum, company) : null;
+
+    if (pNum && !dbMatch && !inFileMatch) {
+      seenBatchLookup.push({
+        id: `batch-${idx}`,
+        policyNumber: pNum,
+        insuranceCompany: company,
+        contractor: row.clientName || null,
+        userId: resolvedAgent.ownerAgentId,
+        ownerName: resolvedAgent.ownerAgentName,
+        isArchived: false,
+      });
+    }
+
+    const duplicateStatus: "NEW" | "EXISTS_IN_AGENCY" | "DUPLICATE_IN_FILE" = dbMatch
+      ? "EXISTS_IN_AGENCY"
+      : inFileMatch
+      ? "DUPLICATE_IN_FILE"
+      : "NEW";
+
+    return {
+      rowIndex: idx,
+      ownerAgentId: resolvedAgent.ownerAgentId,
+      ownerAgentName: resolvedAgent.ownerAgentName,
+      agentMatchStatus: resolvedAgent.agentMatchStatus,
+      duplicateStatus,
+      matchType: dbMatch?.matchType || inFileMatch?.matchType || null,
+      existingPolicy: dbMatch
+        ? {
+            id: dbMatch.match.id,
+            policyNumber: dbMatch.match.policyNumber,
+            ownerUserId: dbMatch.match.userId,
+            ownerName: dbMatch.match.ownerName || "Agente",
+            isArchived: dbMatch.match.isArchived,
+            canActorUpdate: ctx.isAdmin || dbMatch.match.userId === ctx.userId,
+          }
+        : null,
+    };
+  });
+
+  return {
+    isAdmin: ctx.isAdmin,
+    currentUserId: ctx.userId,
+    agencyAgents: directory.members.map((m) => ({
+      id: m.id,
+      name: m.name || m.email,
+      email: m.email,
+      role: m.role,
+    })),
+    results,
+    summary: {
+      total: results.length,
+      newCount: results.filter((r) => r.duplicateStatus === "NEW").length,
+      existingCount: results.filter((r) => r.duplicateStatus === "EXISTS_IN_AGENCY").length,
+      inFileDuplicateCount: results.filter((r) => r.duplicateStatus === "DUPLICATE_IN_FILE").length,
+      unmatchedAgentCount: results.filter((r) => r.agentMatchStatus === "UNMATCHED").length,
+    },
+  };
+}
+
+export async function uploadPoliciesLayout(
+  parsedData: any[],
+  options?: {
+    defaultAgentId?: string;
+    duplicateStrategy?: "SKIP" | "COMPLEMENT";
+    targetAgencyId?: string;
+  }
+) {
   try {
-    const ctx = await getSessionContext();
+    const ctx = await getSessionContext(options?.targetAgencyId);
+    const duplicateStrategy = options?.duplicateStrategy || "SKIP";
 
     let createdClients = 0;
     let createdPolicies = 0;
     let updatedPolicies = 0;
+    let skippedDuplicates = 0;
+    let skippedInFileDuplicates = 0;
 
     const safeDateUTCNoon = (val: any): Date | null => {
       if (!val) return null;
@@ -1013,29 +1366,56 @@ export async function uploadPoliciesLayout(parsedData: any[]) {
     };
 
     const agencyId = ctx.agencyId;
+    const directory = await getAgencyMemberDirectory(agencyId);
 
-    const uniqueClientNames = Array.from(
-      new Set(parsedData.map((r) => (r.clientName ? String(r.clientName).trim() : "")).filter(Boolean))
+    // Resolver agente propietario por cada fila estrictamente dentro de ctx.agencyId
+    const rowAgents = parsedData.map((row) =>
+      resolveImportRowAgent(row, ctx, directory, options?.defaultAgentId)
     );
-    const existingClients = await prisma.client.findMany({
-      where: { userId: ctx.userId, name: { in: uniqueClientNames } },
-    });
-    const clientMap = new Map(existingClients.map((c) => [c.name, c]));
 
-    const newClientsData = [];
-    for (const name of uniqueClientNames) {
-      if (!clientMap.has(name)) {
-        const row = parsedData.find((r) => String(r.clientName || "").trim() === name);
-        if (row) {
-          newClientsData.push({
-            agencyId,
-            name,
-            email: row.email ? String(row.email).trim() : null,
-            phone: row.phone ? String(row.phone).trim() : null,
-            birthDate: safeDateUTCNoon(row.birthDate),
-            userId: ctx.userId,
-          });
-        }
+    // Cargar clientes existentes estrictamente acotados por agencyId (y userId si no es admin)
+    const existingClients = await prisma.client.findMany({
+      where: ctx.isAdmin
+        ? { agencyId, isArchived: false }
+        : { agencyId, userId: ctx.userId, isArchived: false },
+    });
+
+    const clientByOwnerAndName = new Map<string, (typeof existingClients)[number]>();
+    for (const c of existingClients) {
+      const key = `${c.userId}|${normalizePersonNameKey(c.name)}`;
+      if (!clientByOwnerAndName.has(key)) {
+        clientByOwnerAndName.set(key, c);
+      }
+    }
+
+    const newClientsData: Array<{
+      agencyId: string;
+      name: string;
+      email: string | null;
+      phone: string | null;
+      birthDate: Date | null;
+      userId: string;
+    }> = [];
+    const queuedClientKeys = new Set<string>();
+
+    for (let idx = 0; idx < parsedData.length; idx++) {
+      const row = parsedData[idx];
+      const clientName = row.clientName ? String(row.clientName).trim() : "";
+      if (!clientName) continue;
+
+      const ownerUserId = rowAgents[idx].ownerAgentId;
+      const clientKey = `${ownerUserId}|${normalizePersonNameKey(clientName)}`;
+
+      if (!clientByOwnerAndName.has(clientKey) && !queuedClientKeys.has(clientKey)) {
+        queuedClientKeys.add(clientKey);
+        newClientsData.push({
+          agencyId,
+          name: clientName,
+          email: row.email ? String(row.email).trim() : null,
+          phone: row.phone ? String(row.phone).trim() : null,
+          birthDate: safeDateUTCNoon(row.birthDate),
+          userId: ownerUserId,
+        });
       }
     }
 
@@ -1043,30 +1423,58 @@ export async function uploadPoliciesLayout(parsedData: any[]) {
       await prisma.client.createMany({ data: newClientsData, skipDuplicates: true });
       createdClients += newClientsData.length;
 
-      const updatedClients = await prisma.client.findMany({
-        where: { userId: ctx.userId, name: { in: uniqueClientNames } },
+      const refreshedClients = await prisma.client.findMany({
+        where: ctx.isAdmin
+          ? { agencyId, isArchived: false }
+          : { agencyId, userId: ctx.userId, isArchived: false },
       });
-      updatedClients.forEach((c) => clientMap.set(c.name, c));
+      for (const c of refreshedClients) {
+        const key = `${c.userId}|${normalizePersonNameKey(c.name)}`;
+        if (!clientByOwnerAndName.has(key)) {
+          clientByOwnerAndName.set(key, c);
+        }
+      }
     }
 
-    const policyNumbers = Array.from(
-      new Set(parsedData.map((r) => (r.policyNumber ? String(r.policyNumber).trim() : null)).filter(Boolean))
-    );
+    // Cargar pólizas existentes ESTRICTAMENTE de la agencia actual (aislamiento multi-inquilino)
     const existingPolicies = await prisma.policy.findMany({
-      where: { policyNumber: { in: policyNumbers as string[] } },
+      where: { agencyId },
+      include: { user: { select: { name: true, email: true } } },
     });
-    const policyMap = new Map(existingPolicies.map((p) => [p.policyNumber, p]));
+    const existingPolicyById = new Map(existingPolicies.map((p) => [p.id, p]));
+    const dbLookup: PolicyLookupRecord[] = existingPolicies.map((p) => ({
+      id: p.id,
+      policyNumber: p.policyNumber,
+      insuranceCompany: p.insuranceCompany,
+      contractor: p.contractor,
+      userId: p.userId,
+      ownerName: p.user?.name || p.user?.email || null,
+      pdfUrl: p.pdfUrl,
+      annualPremium: p.annualPremium,
+      isArchived: p.isArchived,
+    }));
+    const seenBatchLookup: PolicyLookupRecord[] = [];
 
-    const newPoliciesData = [];
-    for (const row of parsedData) {
+    const newPoliciesData: any[] = [];
+    const pendingComplementOps: Array<{
+      policyId: string;
+      patch: Record<string, any>;
+      reassignOwnerId: string | null;
+    }> = [];
+    for (let idx = 0; idx < parsedData.length; idx++) {
+      const row = parsedData[idx];
       const clientName = row.clientName ? String(row.clientName).trim() : "";
       const pNum = row.policyNumber ? String(row.policyNumber).trim() : "";
       if (!clientName || !pNum) continue;
+
+      const resolvedAgent = rowAgents[idx];
+      const ownerUserId = resolvedAgent.ownerAgentId;
 
       const effectiveDateUTC = safeDateUTCNoon(row.effectiveDate);
       const renewalDateUTC = safeDateUTCNoon(row.renewalDate);
       const productStr = row.product ? String(row.product).trim() : null;
       const companyStr = row.insuranceCompany ? String(row.insuranceCompany).trim() : null;
+      const canonicalComp = companyStr ? canonicalCompanyName(companyStr) : null;
       const obsStr = row.observations ? String(row.observations).trim() : null;
       const { ramo, subRamo, vidaObjetivo, tipoVigencia } = inferRamoAndVigencia(
         productStr,
@@ -1082,51 +1490,133 @@ export async function uploadPoliciesLayout(parsedData: any[]) {
       const annivDay = effectiveDateUTC ? effectiveDateUTC.getUTCDate() : null;
       const annivMonth = effectiveDateUTC ? effectiveDateUTC.getUTCMonth() + 1 : null;
 
-      if (!policyMap.has(pNum)) {
-        const client = clientMap.get(clientName);
-        if (client) {
-          newPoliciesData.push({
-            agencyId,
-            policyNumber: pNum,
-            clientId: client.id,
-            contractor: clientName,
-            insured: row.insured ? String(row.insured).trim() : clientName,
-            product: productStr,
-            insuranceCompany: companyStr ? canonicalCompanyName(companyStr) : null,
-            ramo,
-            subRamo,
-            vidaObjetivo,
-            tipoVigencia,
-            currency: row.currency ? String(row.currency).trim().toUpperCase() : "MXN",
-            status: "VIGENTE",
-            effectiveDate: effectiveDateUTC,
-            renewalDate: renewalDateUTC,
-            anniversaryDay: annivDay,
-            anniversaryMonth: annivMonth,
-            annualPremium: row.annualPremium
-              ? parseFloat(String(row.annualPremium).replace(/[^0-9.-]+/g, "")) || 0
-              : 0,
-            paymentMethod: row.paymentMethod ? String(row.paymentMethod).trim() : "Anual",
-            approximateCommission: row.approximateCommission
-              ? parseFloat(String(row.approximateCommission).replace(/[^0-9.-]+/g, "")) || 0
-              : 0,
-            approximateBonus: row.approximateBonus
-              ? parseFloat(String(row.approximateBonus).replace(/[^0-9.-]+/g, "")) || 0
-              : 0,
-            observations: row.observations ? String(row.observations).trim() : null,
-            userId: ctx.userId,
-          });
-          policyMap.set(pNum, true as any);
+      const dbMatch = findMatchingPolicyInList(dbLookup, pNum, canonicalComp);
+      if (dbMatch) {
+        const existingPol = existingPolicyById.get(dbMatch.match.id);
+        if (!existingPol) {
+          skippedDuplicates++;
+          continue;
         }
-      } else {
-        const existingPol = policyMap.get(pNum);
-        if (existingPol && typeof existingPol === "object" && existingPol.userId === ctx.userId && existingPol.isArchived) {
-          await prisma.policy.update({
-            where: { id: existingPol.id },
-            data: { isArchived: false, deletedAt: null },
-          });
-          updatedPolicies++;
+
+        const actorCanModify = ctx.isAdmin || existingPol.userId === ctx.userId;
+        if (duplicateStrategy === "COMPLEMENT" && actorCanModify) {
+          const patch: Record<string, any> = {};
+          if (existingPol.isArchived) {
+            patch.isArchived = false;
+            patch.deletedAt = null;
+          }
+          if (!existingPol.product && productStr) patch.product = productStr;
+          if (!existingPol.insuranceCompany && canonicalComp) patch.insuranceCompany = canonicalComp;
+          if (!existingPol.observations && obsStr) patch.observations = obsStr;
+          if (!existingPol.effectiveDate && effectiveDateUTC) {
+            patch.effectiveDate = effectiveDateUTC;
+            patch.anniversaryDay = annivDay;
+            patch.anniversaryMonth = annivMonth;
+          }
+          if (!existingPol.renewalDate && renewalDateUTC) patch.renewalDate = renewalDateUTC;
+          const rowPrem = row.annualPremium
+            ? parseFloat(String(row.annualPremium).replace(/[^0-9.-]+/g, "")) || 0
+            : 0;
+          if ((!existingPol.annualPremium || existingPol.annualPremium <= 0) && rowPrem > 0) {
+            patch.annualPremium = rowPrem;
+          }
+          const explicitReassign =
+            ctx.isAdmin &&
+            ["EXPLICIT", "MATCHED_EMAIL", "MATCHED_NAME"].includes(resolvedAgent.agentMatchStatus) &&
+            ownerUserId !== existingPol.userId;
+          if (explicitReassign) {
+            patch.userId = ownerUserId;
+          }
+
+          if (Object.keys(patch).length > 0) {
+            pendingComplementOps.push({
+              policyId: existingPol.id,
+              patch,
+              reassignOwnerId: explicitReassign ? ownerUserId : null,
+            });
+          } else {
+            skippedDuplicates++;
+          }
+        } else {
+          skippedDuplicates++;
         }
+        continue;
+      }
+
+      const inFileMatch = findMatchingPolicyInList(seenBatchLookup, pNum, canonicalComp);
+      if (inFileMatch) {
+        skippedInFileDuplicates++;
+        continue;
+      }
+
+      const clientKey = `${ownerUserId}|${normalizePersonNameKey(clientName)}`;
+      const client = clientByOwnerAndName.get(clientKey);
+      if (client) {
+        newPoliciesData.push({
+          agencyId,
+          policyNumber: pNum,
+          clientId: client.id,
+          contractor: clientName,
+          insured: row.insured ? String(row.insured).trim() : clientName,
+          product: productStr,
+          insuranceCompany: canonicalComp,
+          ramo,
+          subRamo,
+          vidaObjetivo,
+          tipoVigencia,
+          currency: row.currency ? String(row.currency).trim().toUpperCase() : "MXN",
+          status: "VIGENTE",
+          effectiveDate: effectiveDateUTC,
+          renewalDate: renewalDateUTC,
+          anniversaryDay: annivDay,
+          anniversaryMonth: annivMonth,
+          annualPremium: row.annualPremium
+            ? parseFloat(String(row.annualPremium).replace(/[^0-9.-]+/g, "")) || 0
+            : 0,
+          paymentMethod: row.paymentMethod ? String(row.paymentMethod).trim() : "Anual",
+          approximateCommission: row.approximateCommission
+            ? parseFloat(String(row.approximateCommission).replace(/[^0-9.-]+/g, "")) || 0
+            : 0,
+          approximateBonus: row.approximateBonus
+            ? parseFloat(String(row.approximateBonus).replace(/[^0-9.-]+/g, "")) || 0
+            : 0,
+          observations: obsStr,
+          userId: ownerUserId,
+        });
+
+        seenBatchLookup.push({
+          id: `batch-${idx}`,
+          policyNumber: pNum,
+          insuranceCompany: canonicalComp,
+          contractor: clientName,
+          userId: ownerUserId,
+          isArchived: false,
+        });
+      }
+    }
+
+    if (pendingComplementOps.length > 0) {
+      const CHUNK_SIZE = 10;
+      for (let i = 0; i < pendingComplementOps.length; i += CHUNK_SIZE) {
+        const chunk = pendingComplementOps.slice(i, i + CHUNK_SIZE);
+        await Promise.all(
+          chunk.map(async (op) => {
+            await prisma.policy.update({
+              where: { id: op.policyId },
+              data: op.patch,
+            });
+            if (op.reassignOwnerId) {
+              await prisma.policyReceipt.updateMany({
+                where: {
+                  policyId: op.policyId,
+                  status: { in: ["PENDIENTE", "EN_GRACIA", "POR_CONFIRMAR"] },
+                },
+                data: { userId: op.reassignOwnerId },
+              });
+            }
+          })
+        );
+        updatedPolicies += chunk.length;
       }
     }
 
@@ -1134,9 +1624,12 @@ export async function uploadPoliciesLayout(parsedData: any[]) {
       await prisma.policy.createMany({ data: newPoliciesData, skipDuplicates: true });
       createdPolicies += newPoliciesData.length;
 
-      // Generar recibos para las pólizas recién importadas
+      // Generar recibos para las pólizas recién importadas acotado ESTRICTAMENTE por agencyId
       const insertedPolicies = await prisma.policy.findMany({
-        where: { policyNumber: { in: newPoliciesData.map((p) => p.policyNumber) } },
+        where: {
+          agencyId,
+          policyNumber: { in: newPoliciesData.map((p) => p.policyNumber) },
+        },
       });
       const allDrafts = insertedPolicies.flatMap((p) =>
         buildPolicyReceiptsDrafts(p, { autoMarkHistoricalPaid: true })
@@ -1154,7 +1647,14 @@ export async function uploadPoliciesLayout(parsedData: any[]) {
     revalidatePath("/admin");
     revalidatePath("/admin/produccion");
     revalidatePath("/ranking");
-    return { success: true, createdClients, createdPolicies, updatedPolicies };
+    return {
+      success: true,
+      createdClients,
+      createdPolicies,
+      updatedPolicies,
+      skippedDuplicates,
+      skippedInFileDuplicates,
+    };
   } catch (e: any) {
     console.error("Upload error:", e);
     return { error: String(e.message || e) };
@@ -1243,14 +1743,61 @@ export async function createClientAndPolicyFromAi(payload: {
     if (validOwner) targetOwnerUserId = validOwner;
   }
 
+  // Verificar duplicado ANTES de crear/actualizar el cliente (evita clientes huérfanos)
+  const cleanCompany = payload.policyData.insuranceCompany?.trim()
+    ? canonicalCompanyName(payload.policyData.insuranceCompany.trim())
+    : null;
+  const dup = await findAgencyDuplicatePolicy(
+    ctx.agencyId,
+    payload.policyData.policyNumber,
+    cleanCompany
+  );
+
+  if (dup) {
+    const isOwnedByActor = dup.match.userId === ctx.userId || ctx.isAdmin;
+    const ownerLabel = dup.match.ownerName || "un agente de tu promotoría";
+    return {
+      success: false as const,
+      duplicate: {
+        policyId: dup.match.id,
+        policyNumber: dup.match.policyNumber,
+        matchType: dup.matchType,
+        ownerUserId: dup.match.userId,
+        ownerName: ownerLabel,
+        isOwnedByActor,
+        existingPdfUrl: dup.match.pdfUrl || null,
+        contractor: dup.match.contractor || null,
+        insuranceCompany: dup.match.insuranceCompany || null,
+        isArchived: dup.match.isArchived,
+      },
+      error: isOwnedByActor
+        ? `La póliza ${dup.match.policyNumber} ya está registrada en tu cartera (${dup.matchType === "NORMALIZED" ? "coincidencia por formato de folio" : "mismo número"}). Puedes adjuntar el PDF o complementar sus datos sin duplicarla.`
+        : `La póliza ${dup.match.policyNumber} ya está registrada en tu promotoría a nombre de ${ownerLabel}. Pide a tu administrador reasignarla o compartirla.`,
+    };
+  }
+
   let targetClientId = payload.existingClientId || null;
+  let newlyCreatedClientId: string | null = null;
 
   if (!targetClientId) {
-    const existingClient = await prisma.client.findFirst({
+    const candidateClients = await prisma.client.findMany({
       where: ctx.isAdmin
-        ? { agencyId: ctx.agencyId, name: { equals: validatedClient.name, mode: "insensitive" }, isArchived: false }
-        : { userId: ctx.userId, name: { equals: validatedClient.name, mode: "insensitive" }, isArchived: false },
+        ? { agencyId: ctx.agencyId, isArchived: false }
+        : { agencyId: ctx.agencyId, userId: targetOwnerUserId, isArchived: false },
     });
+
+    const normalizedTargetName = normalizePersonNameKey(validatedClient.name);
+    const normalizedTargetRfc = validatedClient.rfc?.trim().toUpperCase() || "";
+
+    const existingClient =
+      (normalizedTargetRfc
+        ? candidateClients.find(
+            (c) => (c.rfc || "").trim().toUpperCase() === normalizedTargetRfc
+          )
+        : undefined) ||
+      candidateClients.find(
+        (c) => normalizePersonNameKey(c.name) === normalizedTargetName
+      );
 
     if (existingClient) {
       targetClientId = existingClient.id;
@@ -1276,24 +1823,130 @@ export async function createClientAndPolicyFromAi(payload: {
         },
       });
       targetClientId = createdClient.id;
+      newlyCreatedClientId = createdClient.id;
     }
   }
 
-  const createdPolicy = await createPolicy(
-    {
-      ...payload.policyData,
-      clientId: targetClientId,
-    },
-    payload.targetAgencyId
-  );
+  let createdPolicy: Awaited<ReturnType<typeof createPolicy>>;
+  try {
+    createdPolicy = await createPolicy(
+      {
+        ...payload.policyData,
+        clientId: targetClientId,
+      },
+      payload.targetAgencyId
+    );
+  } catch (err: any) {
+    if (newlyCreatedClientId) {
+      await prisma.client
+        .delete({ where: { id: newlyCreatedClientId } })
+        .catch(() => {});
+    }
+    const raceDup = await findAgencyDuplicatePolicy(
+      ctx.agencyId,
+      payload.policyData.policyNumber,
+      cleanCompany
+    );
+    if (raceDup) {
+      const isOwnedByActor = raceDup.match.userId === ctx.userId || ctx.isAdmin;
+      const ownerLabel = raceDup.match.ownerName || "un agente de tu promotoría";
+      return {
+        success: false as const,
+        duplicate: {
+          policyId: raceDup.match.id,
+          policyNumber: raceDup.match.policyNumber,
+          matchType: raceDup.matchType,
+          ownerUserId: raceDup.match.userId,
+          ownerName: ownerLabel,
+          isOwnedByActor,
+          existingPdfUrl: raceDup.match.pdfUrl || null,
+          contractor: raceDup.match.contractor || null,
+          insuranceCompany: raceDup.match.insuranceCompany || null,
+          isArchived: raceDup.match.isArchived,
+        },
+        error: isOwnedByActor
+          ? `La póliza ${raceDup.match.policyNumber} ya está registrada en tu cartera. Puedes adjuntar el PDF o complementar sus datos sin duplicarla.`
+          : `La póliza ${raceDup.match.policyNumber} ya está registrada en tu promotoría a nombre de ${ownerLabel}.`,
+      };
+    }
+    throw err;
+  }
 
   revalidatePath("/cartera");
   revalidatePath("/cartera/clientes");
   if (targetClientId) revalidatePath(`/cartera/clientes/${targetClientId}`);
 
   return {
-    success: true,
+    success: true as const,
     clientId: targetClientId,
     policy: createdPolicy,
+  };
+}
+
+export async function attachPdfAndComplementExistingPolicy(input: {
+  policyId: string;
+  pdfUrl?: string | null;
+  product?: string | null;
+  insuranceCompany?: string | null;
+  observations?: string | null;
+  effectiveDate?: string | null;
+  renewalDate?: string | null;
+  targetAgencyId?: string;
+}) {
+  const ctx = await getSessionContext(input.targetAgencyId);
+
+  const existing = await prisma.policy.findFirst({
+    where: ctx.isAdmin
+      ? { id: input.policyId, agencyId: ctx.agencyId }
+      : { id: input.policyId, agencyId: ctx.agencyId, userId: ctx.userId },
+  });
+
+  if (!existing) {
+    throw new Error("Póliza no encontrada o sin permisos en tu promotoría.");
+  }
+
+  const patch: Record<string, any> = {};
+  if (existing.isArchived) {
+    patch.isArchived = false;
+    patch.deletedAt = null;
+  }
+  if (input.pdfUrl) {
+    patch.pdfUrl = input.pdfUrl;
+  }
+  if (!existing.product && input.product?.trim()) {
+    patch.product = input.product.trim();
+  }
+  if (!existing.insuranceCompany && input.insuranceCompany?.trim()) {
+    patch.insuranceCompany = canonicalCompanyName(input.insuranceCompany.trim());
+  }
+  if (!existing.observations && input.observations?.trim()) {
+    patch.observations = input.observations.trim();
+  }
+  const effDate = toUTCNoonDate(input.effectiveDate);
+  if (!existing.effectiveDate && effDate) {
+    patch.effectiveDate = effDate;
+    patch.anniversaryDay = effDate.getUTCDate();
+    patch.anniversaryMonth = effDate.getUTCMonth() + 1;
+  }
+  const renDate = toUTCNoonDate(input.renewalDate);
+  if (!existing.renewalDate && renDate) {
+    patch.renewalDate = renDate;
+  }
+
+  const updated =
+    Object.keys(patch).length > 0
+      ? await prisma.policy.update({
+          where: { id: existing.id },
+          data: patch,
+        })
+      : existing;
+
+  revalidatePath("/cartera");
+  revalidatePath("/cartera/clientes");
+  if (existing.clientId) revalidatePath(`/cartera/clientes/${existing.clientId}`);
+
+  return {
+    success: true as const,
+    policy: updated,
   };
 }

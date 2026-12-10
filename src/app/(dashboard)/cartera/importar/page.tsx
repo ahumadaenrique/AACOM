@@ -1,7 +1,11 @@
 "use client";
 
-import { useState } from "react";
-import { uploadPoliciesLayout } from "../actions";
+import { useState, useEffect } from "react";
+import {
+  uploadPoliciesLayout,
+  previewPoliciesImport,
+  getCarteraFormCatalogs,
+} from "../actions";
 import * as xlsx from "xlsx";
 import {
   Card,
@@ -18,6 +22,9 @@ import {
   Loader2,
   CheckCircle2,
   ArrowLeft,
+  Users,
+  AlertTriangle,
+  ShieldCheck,
 } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import { useRouter } from "next/navigation";
@@ -35,10 +42,91 @@ import {
 export default function ImportarCartera() {
   const [file, setFile] = useState<File | null>(null);
   const [isUploading, setIsUploading] = useState(false);
+  const [isPreviewing, setIsPreviewing] = useState(false);
   const [parsedData, setParsedData] = useState<any[]>([]);
   const [showAllRows, setShowAllRows] = useState(false);
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [currentUserId, setCurrentUserId] = useState("");
+  const [agencyAgents, setAgencyAgents] = useState<
+    Array<{ id: string; name: string; email: string; role: string }>
+  >([]);
+  const [defaultAgentId, setDefaultAgentId] = useState("");
+  const [duplicateStrategy, setDuplicateStrategy] = useState<"SKIP" | "COMPLEMENT">("SKIP");
+  const [previewSummary, setPreviewSummary] = useState<{
+    total: number;
+    newCount: number;
+    existingCount: number;
+    inFileDuplicateCount: number;
+    unmatchedAgentCount: number;
+  } | null>(null);
   const { toast } = useToast();
   const router = useRouter();
+
+  useEffect(() => {
+    let cancelled = false;
+    getCarteraFormCatalogs()
+      .then((cat) => {
+        if (cancelled) return;
+        setIsAdmin(cat.isAdmin);
+        setCurrentUserId(cat.currentUserId);
+        setAgencyAgents(cat.agencyAgents);
+        setDefaultAgentId((prev) => prev || cat.currentUserId || "");
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const runServerPreview = async (
+    rowsToCheck: any[],
+    fallbackAgentId?: string
+  ) => {
+    if (rowsToCheck.length === 0) {
+      setPreviewSummary(null);
+      return;
+    }
+    setIsPreviewing(true);
+    try {
+      const preview = await previewPoliciesImport(
+        rowsToCheck.map((r) => ({
+          policyNumber: r.policyNumber,
+          clientName: r.clientName,
+          insuranceCompany: r.insuranceCompany,
+          agentHint: r.agentHint,
+          ownerAgentId: r.ownerAgentId,
+        })),
+        { defaultAgentId: fallbackAgentId || defaultAgentId || currentUserId }
+      );
+      setIsAdmin(preview.isAdmin);
+      setCurrentUserId(preview.currentUserId);
+      setAgencyAgents(preview.agencyAgents);
+      setPreviewSummary(preview.summary);
+      setParsedData((prev) =>
+        prev.map((item, idx) => {
+          const r = preview.results[idx];
+          if (!r) return item;
+          return {
+            ...item,
+            ownerAgentId: item.ownerAgentManuallySet ? item.ownerAgentId : r.ownerAgentId,
+            ownerAgentName: item.ownerAgentManuallySet
+              ? item.ownerAgentName
+              : r.ownerAgentName,
+            agentMatchStatus: item.ownerAgentManuallySet
+              ? "EXPLICIT"
+              : r.agentMatchStatus,
+            duplicateStatus: r.duplicateStatus,
+            matchType: r.matchType,
+            existingPolicy: r.existingPolicy,
+          };
+        })
+      );
+    } catch (err) {
+      console.warn("Preview import check warning:", err);
+    } finally {
+      setIsPreviewing(false);
+    }
+  };
 
   const normalizeExcelDate = (cellVal: any): string | null => {
     if (!cellVal) return null;
@@ -104,6 +192,14 @@ export default function ImportarCartera() {
               policyNumber: row[14]
                 ? String(row[14]).trim()
                 : `POL-${Math.random().toString(36).substring(2, 8).toUpperCase()}`,
+              agentHint: row[17] ? String(row[17]).trim() : "",
+              ownerAgentId: "",
+              ownerAgentName: "",
+              ownerAgentManuallySet: false,
+              agentMatchStatus: "",
+              duplicateStatus: "NEW",
+              matchType: null as string | null,
+              existingPolicy: null as any,
               ramo: resolved.ramo,
               subRamo: resolved.subRamo,
               subRamoKey: resolved.classified.subRamoKey,
@@ -119,6 +215,7 @@ export default function ImportarCartera() {
 
         setParsedData(parsed);
         setShowAllRows(false);
+        void runServerPreview(parsed, defaultAgentId || currentUserId);
       } catch {
         toast({
           title: "Error al procesar",
@@ -150,11 +247,25 @@ export default function ImportarCartera() {
     setIsUploading(true);
 
     try {
-      const res = await uploadPoliciesLayout(parsedData);
+      const res: any = await uploadPoliciesLayout(parsedData, {
+        defaultAgentId: defaultAgentId || currentUserId || undefined,
+        duplicateStrategy,
+      });
       if (res.error) throw new Error(res.error);
+      const parts = [
+        `${res.createdClients || 0} clientes nuevos`,
+        `${res.createdPolicies || 0} pólizas nuevas`,
+      ];
+      if (res.updatedPolicies > 0) {
+        parts.push(`${res.updatedPolicies} complementadas`);
+      }
+      if (res.skippedDuplicates > 0 || res.skippedInFileDuplicates > 0) {
+        const skippedTotal = (res.skippedDuplicates || 0) + (res.skippedInFileDuplicates || 0);
+        parts.push(`${skippedTotal} duplicadas omitidas`);
+      }
       toast({
-        title: "Cartera importada exitosamente",
-        description: `Se procesaron ${res.createdClients} clientes nuevos y ${res.createdPolicies} pólizas nuevas.`,
+        title: "Importación completada",
+        description: `Resultado: ${parts.join(" • ")}.`,
       });
       router.push("/cartera");
     } catch (err: any) {
@@ -193,6 +304,22 @@ export default function ImportarCartera() {
     );
   };
 
+  const handleRowAgentChange = (rowIndex: number, nextAgentId: string) => {
+    const found = agencyAgents.find((a) => a.id === nextAgentId);
+    setParsedData((prev) =>
+      prev.map((item, idx) => {
+        if (idx !== rowIndex) return item;
+        return {
+          ...item,
+          ownerAgentId: nextAgentId,
+          ownerAgentName: found?.name || item.ownerAgentName,
+          ownerAgentManuallySet: true,
+          agentMatchStatus: "EXPLICIT",
+        };
+      })
+    );
+  };
+
   const downloadTemplate = () => {
     const wb = xlsx.utils.book_new();
     const ws_data = [
@@ -214,6 +341,7 @@ export default function ImportarCartera() {
         "Número de Póliza",
         "Ramo / Sub-ramo (Opcional)",
         "Objetivo Vida (Opcional)",
+        "Agente (Correo o Nombre - Opcional Admin)",
       ],
       [
         "Ejemplo: Juan Pérez García",
@@ -233,6 +361,7 @@ export default function ImportarCartera() {
         "308299",
         "Vida Individual",
         "Protección",
+        agencyAgents[0]?.email || "",
       ],
       [
         "Ejemplo: María López Soto",
@@ -252,6 +381,7 @@ export default function ImportarCartera() {
         "GMM-99210",
         "GMM Individual",
         "",
+        agencyAgents[0]?.email || "",
       ],
       [
         "Ejemplo: Logística del Norte SA de CV",
@@ -271,6 +401,7 @@ export default function ImportarCartera() {
         "FLT-44100",
         "Autos Flotilla",
         "",
+        agencyAgents[0]?.email || "",
       ],
     ];
     const ws = xlsx.utils.aoa_to_sheet(ws_data);
@@ -294,6 +425,16 @@ export default function ImportarCartera() {
     const wsCatalog = xlsx.utils.aoa_to_sheet(catalogRows);
     wsCatalog["!cols"] = [{ wch: 44 }, { wch: 48 }, { wch: 58 }];
     xlsx.utils.book_append_sheet(wb, wsCatalog, "Catálogo Ramos");
+
+    if (isAdmin && agencyAgents.length > 0) {
+      const agentRows = [
+        ["Nombre del Agente", "Correo Electrónico (Recomendado en Columna R)", "Rol"],
+        ...agencyAgents.map((a) => [a.name, a.email, a.role]),
+      ];
+      const wsAgents = xlsx.utils.aoa_to_sheet(agentRows);
+      wsAgents["!cols"] = [{ wch: 32 }, { wch: 42 }, { wch: 16 }];
+      xlsx.utils.book_append_sheet(wb, wsAgents, "Catálogo Agentes");
+    }
 
     xlsx.writeFile(wb, "Layout_Cartera_Modelo.xlsx");
   };
@@ -357,6 +498,7 @@ export default function ImportarCartera() {
                   onClick={() => {
                     setFile(null);
                     setParsedData([]);
+                    setPreviewSummary(null);
                   }}
                   className="mt-2 text-destructive"
                 >
@@ -403,10 +545,91 @@ export default function ImportarCartera() {
       {parsedData.length > 0 && (
         <Card>
           <CardHeader>
-            <CardTitle>Vista Previa de Datos ({parsedData.length} filas)</CardTitle>
+            <CardTitle className="flex flex-wrap items-center justify-between gap-2">
+              <span>Vista Previa de Datos ({parsedData.length} filas)</span>
+              {isPreviewing && (
+                <span className="inline-flex items-center gap-1.5 text-xs font-medium text-indigo-600">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  Validando duplicados y agentes...
+                </span>
+              )}
+            </CardTitle>
             <CardDescription>
-              Verifica fechas, montos en MXN y el Ramo / Sub-ramo detectado (puedes ajustarlo aquí antes de confirmar).
+              Verifica fechas, montos en MXN, control de duplicados y el Ramo / Sub-ramo detectado antes de confirmar.
             </CardDescription>
+
+            {/* Controles Admin Multi-Agente y Política de Duplicados */}
+            <div className="mt-3 grid gap-3 md:grid-cols-2 p-3.5 rounded-xl border bg-muted/25">
+              {isAdmin && agencyAgents.length > 0 && (
+                <div className="space-y-1">
+                  <label className="text-xs font-bold text-indigo-700 dark:text-indigo-300 flex items-center gap-1.5">
+                    <Users className="w-3.5 h-3.5" />
+                    Agente Titular por Defecto (filas sin Columna R)
+                  </label>
+                  <select
+                    value={defaultAgentId}
+                    onChange={(e) => {
+                      const nextId = e.target.value;
+                      setDefaultAgentId(nextId);
+                      void runServerPreview(parsedData, nextId);
+                    }}
+                    className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs font-medium"
+                  >
+                    {agencyAgents.map((ag) => (
+                      <option key={ag.id} value={ag.id}>
+                        {ag.name} ({ag.email})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <div className={`space-y-1 ${!isAdmin || agencyAgents.length === 0 ? "md:col-span-2" : ""}`}>
+                <label className="text-xs font-bold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
+                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
+                  Control si una póliza ya existe en tu promotoría
+                </label>
+                <select
+                  value={duplicateStrategy}
+                  onChange={(e) =>
+                    setDuplicateStrategy(e.target.value as "SKIP" | "COMPLEMENT")
+                  }
+                  className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs font-medium"
+                >
+                  <option value="SKIP">
+                    Omitir duplicadas (Recomendado — protege datos y recibos existentes)
+                  </option>
+                  <option value="COMPLEMENT">
+                    Complementar solo campos vacíos / reasignar titular (sin duplicar póliza)
+                  </option>
+                </select>
+              </div>
+            </div>
+
+            {previewSummary && (
+              <div className="flex flex-wrap gap-2 pt-2">
+                <span className="inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-0.5 rounded-full border bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/30">
+                  🟢 Nuevas: {previewSummary.newCount}
+                </span>
+                {previewSummary.existingCount > 0 && (
+                  <span className="inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-0.5 rounded-full border bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/30">
+                    🟡 Ya existen en tu promotoría: {previewSummary.existingCount}
+                  </span>
+                )}
+                {previewSummary.inFileDuplicateCount > 0 && (
+                  <span className="inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-0.5 rounded-full border bg-rose-500/10 text-rose-700 dark:text-rose-300 border-rose-500/30">
+                    🔴 Repetidas en el Excel: {previewSummary.inFileDuplicateCount}
+                  </span>
+                )}
+                {isAdmin && previewSummary.unmatchedAgentCount > 0 && (
+                  <span className="inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-0.5 rounded-full border bg-orange-500/10 text-orange-700 dark:text-orange-300 border-orange-500/30">
+                    <AlertTriangle className="w-3 h-3" />
+                    Agente sin coincidencia (usará defecto): {previewSummary.unmatchedAgentCount}
+                  </span>
+                )}
+              </div>
+            )}
+
             <div className="flex flex-wrap gap-1.5 pt-2">
               {SUB_RAMOS_CATALOG.map((sr) => {
                 const count = parsedData.filter((r) => r.subRamoKey === sr.key).length;
@@ -427,8 +650,12 @@ export default function ImportarCartera() {
             <table className="w-full text-sm text-left">
               <thead className="text-xs uppercase bg-muted text-muted-foreground sticky top-0 z-10">
                 <tr>
+                  <th className="px-3 py-3">Estado</th>
                   <th className="px-3 py-3">Póliza</th>
                   <th className="px-3 py-3">Cliente</th>
+                  {isAdmin && agencyAgents.length > 0 && (
+                    <th className="px-3 py-3">Agente Titular</th>
+                  )}
                   <th className="px-3 py-3">Producto</th>
                   <th className="px-3 py-3">Ramo / Sub-ramo</th>
                   <th className="px-3 py-3">Aseguradora</th>
@@ -439,8 +666,50 @@ export default function ImportarCartera() {
               <tbody>
                 {(showAllRows ? parsedData : parsedData.slice(0, 50)).map((row, i) => (
                   <tr key={i} className="border-b">
+                    <td className="px-3 py-2.5 text-[11px]">
+                      {row.duplicateStatus === "EXISTS_IN_AGENCY" ? (
+                        <span
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-800 dark:text-amber-300 font-semibold whitespace-nowrap"
+                          title={`Ya registrada con ${row.existingPolicy?.ownerName || "otro titular"} (${row.matchType === "NORMALIZED" ? "folio similar" : "folio exacto"})`}
+                        >
+                          🟡 Existe ({row.existingPolicy?.ownerName?.split(" ")[0] || "Promotoría"})
+                        </span>
+                      ) : row.duplicateStatus === "DUPLICATE_IN_FILE" ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-700 dark:text-rose-300 font-semibold whitespace-nowrap">
+                          🔴 Repetida
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-semibold whitespace-nowrap">
+                          🟢 Nueva
+                        </span>
+                      )}
+                    </td>
                     <td className="px-3 py-2.5 font-mono text-xs">{row.policyNumber}</td>
                     <td className="px-3 py-2.5 font-medium">{row.clientName}</td>
+                    {isAdmin && agencyAgents.length > 0 && (
+                      <td className="px-3 py-2.5">
+                        <select
+                          value={row.ownerAgentId || defaultAgentId || currentUserId}
+                          onChange={(e) => handleRowAgentChange(i, e.target.value)}
+                          className={`h-7 text-xs rounded-md border px-2 py-0.5 bg-background ${
+                            row.agentMatchStatus === "UNMATCHED"
+                              ? "border-orange-400 text-orange-700 dark:text-orange-300"
+                              : "border-input"
+                          }`}
+                        >
+                          {agencyAgents.map((ag) => (
+                            <option key={ag.id} value={ag.id}>
+                              {ag.name}
+                            </option>
+                          ))}
+                        </select>
+                        {row.agentMatchStatus === "UNMATCHED" && row.agentHint && (
+                          <div className="text-[10px] text-orange-600 mt-0.5">
+                            Sin coincidencia: «{row.agentHint}»
+                          </div>
+                        )}
+                      </td>
+                    )}
                     <td className="px-3 py-2.5 text-xs">{row.product || "-"}</td>
                     <td className="px-3 py-2.5">
                       <div className="flex flex-wrap items-center gap-1.5">

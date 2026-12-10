@@ -3,6 +3,7 @@
 import { useState, useRef, useEffect, useMemo } from "react";
 import {
   createClientAndPolicyFromAi,
+  attachPdfAndComplementExistingPolicy,
   getCarteraFormCatalogs,
 } from "./actions";
 import { uploadAndExtractPolicyPdfSmart } from "./pdfClientHelper";
@@ -43,6 +44,8 @@ import {
   ChevronUp,
   Users,
   DollarSign,
+  AlertTriangle,
+  FileCheck2,
 } from "lucide-react";
 import { useRouter } from "next/navigation";
 
@@ -113,6 +116,18 @@ export default function QuickPdfAiPolicyDialog({
   const [fileName, setFileName] = useState<string | null>(null);
   const [pdfUrl, setPdfUrl] = useState<string | null>(null);
   const [formError, setFormError] = useState<string>("");
+  const [duplicateConflict, setDuplicateConflict] = useState<{
+    policyId: string;
+    policyNumber: string;
+    matchType: "EXACT" | "NORMALIZED";
+    ownerUserId: string;
+    ownerName: string;
+    isOwnedByActor: boolean;
+    existingPdfUrl: string | null;
+    contractor: string | null;
+    insuranceCompany: string | null;
+    isArchived: boolean;
+  } | null>(null);
 
   const [isAdmin, setIsAdmin] = useState(false);
   const [currentUserId, setCurrentUserId] = useState("");
@@ -163,6 +178,7 @@ export default function QuickPdfAiPolicyDialog({
     setPdfUrl(null);
     setShowAdvanced(false);
     setFormError("");
+    setDuplicateConflict(null);
     if (fileInputRef.current) fileInputRef.current.value = "";
   };
 
@@ -173,6 +189,7 @@ export default function QuickPdfAiPolicyDialog({
     } else {
       setFormState(getInitialFormState(defaultAgentId || currentUserId));
       setFormError("");
+      setDuplicateConflict(null);
     }
   };
 
@@ -415,8 +432,9 @@ export default function QuickPdfAiPolicyDialog({
       : null;
 
     setIsSaving(true);
+    setDuplicateConflict(null);
     try {
-      await createClientAndPolicyFromAi({
+      const saveRes: any = await createClientAndPolicyFromAi({
         clientName: formState.clientName,
         clientRfc: formState.clientRfc || null,
         clientEmail: formState.clientEmail || null,
@@ -457,6 +475,20 @@ export default function QuickPdfAiPolicyDialog({
         },
       });
 
+      if (saveRes && saveRes.success === false) {
+        if (saveRes.duplicate) {
+          setDuplicateConflict(saveRes.duplicate);
+        }
+        const dupMsg = saveRes.error || "La póliza ya existe en tu cartera.";
+        setFormError(dupMsg);
+        toast({
+          title: "Póliza ya registrada",
+          description: dupMsg,
+          variant: "destructive",
+        });
+        return;
+      }
+
       toast({
         title: "✅ Póliza guardada en Mi Cartera",
         description: formState.firstReceiptPaid
@@ -473,6 +505,41 @@ export default function QuickPdfAiPolicyDialog({
       toast({
         title: "Error al guardar",
         description: errMsg,
+        variant: "destructive",
+      });
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleAttachToExisting = async () => {
+    if (!duplicateConflict) return;
+    setIsSaving(true);
+    try {
+      await attachPdfAndComplementExistingPolicy({
+        policyId: duplicateConflict.policyId,
+        pdfUrl,
+        product: formState.product,
+        insuranceCompany: formState.insuranceCompany,
+        observations: formState.observations,
+        effectiveDate: formState.effectiveDate,
+        renewalDate: formState.renewalDate,
+        targetAgencyId,
+      });
+      toast({
+        title: "✅ Póliza existente actualizada",
+        description: pdfUrl
+          ? `Se adjuntó el PDF y se complementó la póliza ${duplicateConflict.policyNumber} sin duplicarla.`
+          : `Se complementaron los datos de la póliza ${duplicateConflict.policyNumber} sin duplicarla.`,
+      });
+      resetDialogState();
+      setOpen(false);
+      router.refresh();
+      if (onSavedSuccess) onSavedSuccess();
+    } catch (err: any) {
+      toast({
+        title: "Error al actualizar póliza existente",
+        description: err?.message || "No se pudo actualizar la póliza.",
         variant: "destructive",
       });
     } finally {
@@ -648,9 +715,10 @@ export default function QuickPdfAiPolicyDialog({
             <Label>Número de Póliza *</Label>
             <Input
               value={formState.policyNumber}
-              onChange={(e) =>
-                setFormState({ ...formState, policyNumber: e.target.value })
-              }
+              onChange={(e) => {
+                setDuplicateConflict(null);
+                setFormState({ ...formState, policyNumber: e.target.value });
+              }}
               placeholder="Ej. 308299"
             />
           </div>
@@ -1101,7 +1169,43 @@ export default function QuickPdfAiPolicyDialog({
             </div>
           )}
 
-          {formError && (
+          {duplicateConflict && (
+            <div className="md:col-span-2 p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 space-y-2.5 text-xs">
+              <div className="flex items-start gap-2 text-amber-900 dark:text-amber-200 font-semibold">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                <div>
+                  <p>
+                    Póliza #{duplicateConflict.policyNumber} ya registrada{" "}
+                    {duplicateConflict.matchType === "NORMALIZED"
+                      ? "(coincidencia por formato de folio)"
+                      : ""}
+                  </p>
+                  <p className="font-normal text-amber-800 dark:text-amber-300 mt-0.5">
+                    Titular actual: <strong>{duplicateConflict.ownerName}</strong>
+                    {duplicateConflict.contractor
+                      ? ` • Contratante: ${duplicateConflict.contractor}`
+                      : ""}
+                  </p>
+                </div>
+              </div>
+              {(duplicateConflict.isOwnedByActor || isAdmin) && (
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={isSaving}
+                  onClick={handleAttachToExisting}
+                  className="bg-amber-600 hover:bg-amber-700 text-white w-full sm:w-auto"
+                >
+                  <FileCheck2 className="w-3.5 h-3.5 mr-1.5" />
+                  {pdfUrl
+                    ? "Adjuntar este PDF y complementar póliza existente"
+                    : "Complementar datos faltantes en póliza existente"}
+                </Button>
+              )}
+            </div>
+          )}
+
+          {formError && !duplicateConflict && (
             <div className="md:col-span-2 p-3 rounded-lg bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 text-xs font-semibold text-red-700 dark:text-red-300">
               ⚠️ {formError}
             </div>

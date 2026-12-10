@@ -2034,8 +2034,14 @@ export async function reconcileHistoricalEmissionsToCartera(params: {
 
       const existingByFolio =
         !existingBySource && !g.isSyntheticFolio
-          ? await prisma.policy.findUnique({
-              where: { policyNumber: g.policyNumber },
+          ? await prisma.policy.findFirst({
+              where: {
+                policyNumber: g.policyNumber,
+                OR: [
+                  { agencyId: effectiveAgencyId },
+                  { agencyId: null, user: { agencyId: effectiveAgencyId } },
+                ],
+              },
               include: { receipts: true },
             })
           : null;
