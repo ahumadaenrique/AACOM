@@ -78,6 +78,7 @@ export default async function CarteraDashboard() {
       include: {
         policies: { where: { isArchived: false } },
         user: { select: { name: true } },
+        _count: { select: { tipsParticipants: true } },
       },
       orderBy: { name: "asc" },
     }),

@@ -24,9 +24,14 @@ import {
   Bot,
   Edit3,
   Loader2,
+  Target,
 } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
-import { formatDateSafe, resolveClientBirthdayInfo } from "./dateUtils";
+import {
+  formatDateSafe,
+  isTipsOnlyProspect,
+  resolveClientBirthdayInfo,
+} from "./dateUtils";
 import { saveClientBirthdayWhatsAppConfig } from "./actions";
 
 function extractCleanPhoneDigits(phone?: string | null): string {
@@ -60,6 +65,8 @@ export default function BirthdaysClient({
 }) {
   const [localClients, setLocalClients] = useState<any[]>(clients);
   const [daysHorizon, setDaysHorizon] = useState<number>(30);
+  const [includeTipsProspects, setIncludeTipsProspects] =
+    useState<boolean>(false);
   const [onlyMissingPhone, setOnlyMissingPhone] = useState<boolean>(false);
   const [savingId, setSavingId] = useState<string | null>(null);
 
@@ -82,11 +89,12 @@ export default function BirthdaysClient({
     setLocalClients(clients);
   }, [clients]);
 
-  const upcomingBirthdays = useMemo(() => {
+  const allUpcomingInHorizon = useMemo(() => {
     const items: Array<{
       client: any;
       birthday: NonNullable<ReturnType<typeof resolveClientBirthdayInfo>>;
       cleanDigits: string;
+      isTipsProspect: boolean;
     }> = [];
 
     for (const c of localClients) {
@@ -94,7 +102,12 @@ export default function BirthdaysClient({
       if (!birthday) continue;
       if (birthday.daysUntilBirthday > daysHorizon) continue;
       const cleanDigits = extractCleanPhoneDigits(c.phone);
-      items.push({ client: c, birthday, cleanDigits });
+      items.push({
+        client: c,
+        birthday,
+        cleanDigits,
+        isTipsProspect: isTipsOnlyProspect(c),
+      });
     }
 
     items.sort((a, b) => {
@@ -108,6 +121,19 @@ export default function BirthdaysClient({
 
     return items;
   }, [localClients, daysHorizon]);
+
+  const tipsInHorizonCount = useMemo(
+    () => allUpcomingInHorizon.filter((x) => x.isTipsProspect).length,
+    [allUpcomingInHorizon]
+  );
+
+  const upcomingBirthdays = useMemo(
+    () =>
+      includeTipsProspects
+        ? allUpcomingInHorizon
+        : allUpcomingInHorizon.filter((x) => !x.isTipsProspect),
+    [allUpcomingInHorizon, includeTipsProspects]
+  );
 
   const missingPhoneCount = useMemo(
     () => upcomingBirthdays.filter((x) => x.cleanDigits.length < 10).length,
@@ -334,6 +360,23 @@ export default function BirthdaysClient({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            size="sm"
+            variant={includeTipsProspects ? "default" : "outline"}
+            onClick={() => setIncludeTipsProspects((v) => !v)}
+            className={
+              includeTipsProspects
+                ? "h-8 text-xs gap-1.5 bg-violet-600 hover:bg-violet-700 text-white"
+                : "h-8 text-xs gap-1.5 text-muted-foreground"
+            }
+            title="Los participantes de TIPS sin póliza aparecen apagados por defecto para no mezclarlos con tus clientes reales."
+          >
+            <Target className="w-3.5 h-3.5" />
+            {includeTipsProspects
+              ? `Prospectos TIPS encendidos (${tipsInHorizonCount})`
+              : `Prospectos TIPS apagados (${tipsInHorizonCount})`}
+          </Button>
           {missingPhoneCount > 0 && (
             <Button
               type="button"
@@ -383,18 +426,37 @@ export default function BirthdaysClient({
               <p>
                 {onlyMissingPhone
                   ? "Todos los clientes con cumpleaños próximo ya tienen número registrado."
-                  : `No hay clientes cumpliendo años en los próximos ${daysHorizon} días.`}
+                  : `No hay clientes reales cumpliendo años en los próximos ${daysHorizon} días.`}
               </p>
-              {!onlyMissingPhone && (
-                <p className="text-xs mt-1">
-                  Selecciona 60 o 90 días arriba o verifica que tus clientes
-                  tengan fecha de nacimiento o RFC capturado.
-                </p>
+              {!onlyMissingPhone && !includeTipsProspects && tipsInHorizonCount > 0 ? (
+                <div className="mt-2 flex flex-col items-center gap-2">
+                  <p className="text-xs">
+                    Hay <strong>{tipsInHorizonCount} prospecto(s) de TIPS</strong> ocultos en este rango.
+                  </p>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setIncludeTipsProspects(true)}
+                    className="h-8 text-xs gap-1.5"
+                  >
+                    <Target className="w-3.5 h-3.5" />
+                    Encender prospectos TIPS
+                  </Button>
+                </div>
+              ) : (
+                !onlyMissingPhone && (
+                  <p className="text-xs mt-1">
+                    Selecciona 60 o 90 días arriba o verifica que tus clientes
+                    tengan fecha de nacimiento o RFC capturado.
+                  </p>
+                )
               )}
             </div>
           ) : (
             <div className="divide-y">
-              {displayedBirthdays.map(({ client, birthday, cleanDigits }) => {
+              {displayedBirthdays.map(
+                ({ client, birthday, cleanDigits, isTipsProspect }) => {
                 const hasPhone = cleanDigits.length >= 10;
                 const greetedThisYear =
                   client.lastBirthdayGreetingYear === currentYear;
@@ -414,6 +476,15 @@ export default function BirthdaysClient({
                         >
                           {client.name}
                         </Link>
+                        {isTipsProspect && (
+                          <Badge
+                            variant="outline"
+                            className="bg-violet-500/10 text-violet-700 dark:text-violet-300 border-violet-500/30 text-[11px] gap-1"
+                          >
+                            <Target className="w-3 h-3" />
+                            Prospecto TIPS
+                          </Badge>
+                        )}
                         <Badge
                           variant="outline"
                           className="bg-pink-500/10 text-pink-700 dark:text-pink-300 border-pink-500/30 text-xs"

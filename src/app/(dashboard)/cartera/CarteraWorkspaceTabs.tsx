@@ -26,6 +26,7 @@ import BirthdaysClient from "./BirthdaysClient";
 import {
   computeReceiptLiveStatus,
   formatDateSafe,
+  isTipsOnlyProspect,
   resolveClientBirthdayInfo,
   RAMO_LABELS,
 } from "./dateUtils";
@@ -128,6 +129,7 @@ export default function CarteraWorkspaceTabs({
     let total30 = 0;
     let todayCount = 0;
     for (const c of clientsWithPolicies) {
+      if (isTipsOnlyProspect(c)) continue;
       const info = resolveClientBirthdayInfo(c);
       if (!info) continue;
       if (info.daysUntilBirthday <= 30) {

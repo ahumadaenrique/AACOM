@@ -228,6 +228,25 @@ export function resolveClientBirthdayInfo(
   };
 }
 
+/**
+ * Determina si un registro en Client proviene únicamente de TIPS y aún no tiene
+ * pólizas contratadas (no es cliente real todavía).
+ */
+export function isTipsOnlyProspect(client: any): boolean {
+  if (!client) return false;
+  const hasPolicies = (client.policies || []).length > 0;
+  if (hasPolicies) return false;
+
+  const hasTipsNote = String(client.notes || "")
+    .toUpperCase()
+    .includes("TIPS");
+  const hasTipsParticipants =
+    (client._count?.tipsParticipants || 0) > 0 ||
+    (client.tipsParticipants || []).length > 0;
+
+  return hasTipsNote || hasTipsParticipants;
+}
+
 export interface PolicyCycleInfo {
   isLongTerm: boolean;
   eventType: "ANIVERSARIO" | "RENOVACION";
