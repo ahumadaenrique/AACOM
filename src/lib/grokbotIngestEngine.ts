@@ -18,6 +18,8 @@ import {
 
 export const LOCKED_AGENCY_SLUG = "aacom";
 
+export const HISTORICAL_PRE_CUTOFF_TAG = "[HISTORICO_PRE_CORTE]";
+
 export const GROKBOT_SETTING_KEYS = {
   KEY_SHA256: "grokbot_ingest_key_sha256_aacom",
   KEY_HINT: "grokbot_ingest_key_hint_aacom",
@@ -76,6 +78,13 @@ export interface RollbackLedger {
     paymentNotes: string | null;
     syncedEmissionId: string | null;
   } | null;
+  autoClosedHistoricalReceipts?: Array<{
+    id: string;
+    status: string;
+    paidAt: string | null;
+    paidAmount: number | null;
+    paymentNotes: string | null;
+  }>;
   createdEmissionIds: string[];
   updatedEmissionSnapshots?: Array<{
     id: string;
@@ -1374,6 +1383,7 @@ async function applyNormalizedItemToDatabase(params: {
         replacedUnpaidReceipts: [],
         createdReceiptId: null,
         updatedReceiptSnapshot: null,
+        autoClosedHistoricalReceipts: [],
         createdEmissionIds: [],
         updatedEmissionSnapshots: [],
       };
@@ -1779,7 +1789,10 @@ async function applyNormalizedItemToDatabase(params: {
         } else if (!targetReceipt && item.itemType === "LATINO_RECEIPT" && item.paidAmountMxn > 0) {
           const targetDueCal = toCalendarDateLocal(dueDateUTC) || new Date();
           const unpaidCandidates = policyRecord.receipts.filter(
-            (r) => r.status !== "PAGADO"
+            (r) =>
+              r.status !== "PAGADO" ||
+              ((r.paymentNotes || "").includes(HISTORICAL_PRE_CUTOFF_TAG) &&
+                !(r.paymentNotes || "").includes("[recibo:"))
           );
           if (unpaidCandidates.length > 0) {
             unpaidCandidates.sort((a, b) => {
@@ -1792,8 +1805,27 @@ async function applyNormalizedItemToDatabase(params: {
             });
             const closestCal =
               toCalendarDateLocal(unpaidCandidates[0].dueDate) || targetDueCal;
-            if (Math.abs(differenceInCalendarDays(closestCal, targetDueCal)) <= 50) {
+            const closestDiffDays = Math.abs(
+              differenceInCalendarDays(closestCal, targetDueCal)
+            );
+            if (closestDiffDays <= 50) {
               targetReceipt = unpaidCandidates[0];
+            } else {
+              const sameYearSingle = unpaidCandidates.filter(
+                (r) =>
+                  r.policyYear === item.policyYear &&
+                  r.totalInstallments === 1 &&
+                  r.receiptNumber === 1
+              );
+              if (sameYearSingle.length === 1) {
+                const singleCal =
+                  toCalendarDateLocal(sameYearSingle[0].dueDate) || targetDueCal;
+                if (
+                  Math.abs(differenceInCalendarDays(singleCal, targetDueCal)) <= 180
+                ) {
+                  targetReceipt = sameYearSingle[0];
+                }
+              }
             }
           }
         }
@@ -1803,6 +1835,11 @@ async function applyNormalizedItemToDatabase(params: {
           : `Pago sincronizado Grokbot ${grokTag}`;
         const paidMxnVal = item.paidAmountMxn ?? item.amountMxn;
         const computableMxnVal = item.computableAmountMxn ?? item.amountMxn;
+
+        let appliedReceiptId: string | null = null;
+        let appliedPolicyYear = item.policyYear;
+        let appliedReceiptNumber = item.receiptNumber;
+        let appliedTotalInstallments = item.totalInstallments;
 
         if (targetReceipt) {
           ledger.updatedReceiptSnapshot = {
@@ -1817,7 +1854,12 @@ async function applyNormalizedItemToDatabase(params: {
             syncedEmissionId: targetReceipt.syncedEmissionId,
           };
 
+          const wasHistoricalAutoClosed =
+            (targetReceipt.paymentNotes || "").includes(HISTORICAL_PRE_CUTOFF_TAG) &&
+            !(targetReceipt.paymentNotes || "").includes("[recibo:");
+
           const shouldPreserveManualAmount =
+            !wasHistoricalAutoClosed &&
             targetReceipt.status === "PAGADO" &&
             targetReceipt.paidAmount !== null &&
             !(targetReceipt.paymentNotes || "").includes("[GROKBOT:") &&
@@ -1827,18 +1869,27 @@ async function applyNormalizedItemToDatabase(params: {
             where: { id: targetReceipt.id },
             data: {
               status: "PAGADO",
-              paidAt: targetReceipt.paidAt || paidDateUTC,
+              paidAt: wasHistoricalAutoClosed
+                ? paidDateUTC
+                : targetReceipt.paidAt || paidDateUTC,
               paidAmount: shouldPreserveManualAmount
                 ? targetReceipt.paidAmount
                 : paidMxnVal,
               computableAmount: computableMxnVal,
               agentAllocationsJson: agentAllocations as any,
               adminApproved: true,
-              paymentNotes: targetReceipt.paymentNotes
+              paymentNotes: wasHistoricalAutoClosed
+                ? noteRef
+                : targetReceipt.paymentNotes
                 ? `${targetReceipt.paymentNotes} | ${noteRef}`
                 : noteRef,
             },
           });
+
+          appliedReceiptId = targetReceipt.id;
+          appliedPolicyYear = targetReceipt.policyYear;
+          appliedReceiptNumber = targetReceipt.receiptNumber;
+          appliedTotalInstallments = targetReceipt.totalInstallments;
         } else {
           // Encontrar slot seguro de receiptNumber en ese policyYear sin chocar con @@unique ni consumir cuotas futuras
           const sameYearNumbers = new Set(
@@ -1885,6 +1936,63 @@ async function applyNormalizedItemToDatabase(params: {
             },
           });
           ledger.createdReceiptId = createdRec.id;
+
+          appliedReceiptId = createdRec.id;
+          appliedPolicyYear = createdRec.policyYear;
+          appliedReceiptNumber = createdRec.receiptNumber;
+          appliedTotalInstallments = createdRec.totalInstallments;
+        }
+
+        // 3b. Auto-cerrar únicamente recibos anteriores estrictamente previos al año del corte (< YYYY-01-01)
+        if (
+          !item.isExtraContribution &&
+          paidMxnVal > 0 &&
+          appliedReceiptId &&
+          appliedReceiptNumber >= 1 &&
+          appliedReceiptNumber <= appliedTotalInstallments
+        ) {
+          const eventYear = parseInt(item.eventDateStr.slice(0, 4), 10);
+          const cutoffStartYmd = Number.isFinite(eventYear)
+            ? `${eventYear}-01-01`
+            : `${getCdmxTodayYmd().slice(0, 4)}-01-01`;
+
+          const preCutoffPrior = policyRecord.receipts.filter((r) => {
+            if (r.id === appliedReceiptId) return false;
+            if (r.status === "PAGADO") return false;
+            if (r.receiptNumber < 1 || r.receiptNumber > r.totalInstallments) {
+              return false;
+            }
+            const isStrictlyPrior =
+              r.policyYear < appliedPolicyYear ||
+              (r.policyYear === appliedPolicyYear &&
+                r.receiptNumber < appliedReceiptNumber);
+            if (!isStrictlyPrior) return false;
+            const dueYmd = toYmdKey(r.dueDate);
+            return Boolean(dueYmd && dueYmd < cutoffStartYmd);
+          });
+
+          for (const prevRec of preCutoffPrior) {
+            ledger.autoClosedHistoricalReceipts!.push({
+              id: prevRec.id,
+              status: prevRec.status,
+              paidAt: prevRec.paidAt ? prevRec.paidAt.toISOString() : null,
+              paidAmount: prevRec.paidAmount,
+              paymentNotes: prevRec.paymentNotes,
+            });
+            const closeNote = `Cerrado automático previo al corte ${cutoffStartYmd} ${HISTORICAL_PRE_CUTOFF_TAG} ${grokTag}`;
+            await tx.policyReceipt.update({
+              where: { id: prevRec.id },
+              data: {
+                status: "PAGADO",
+                paidAt: prevRec.dueDate,
+                paidAmount: prevRec.amount,
+                adminApproved: true,
+                paymentNotes: prevRec.paymentNotes
+                  ? `${prevRec.paymentNotes} | ${closeNote}`
+                  : closeNote,
+              },
+            });
+          }
         }
       }
 
@@ -2579,6 +2687,33 @@ async function executeReverseRollbackOnItems(params: {
         }
       }
 
+      if (
+        Array.isArray(ledger.autoClosedHistoricalReceipts) &&
+        ledger.autoClosedHistoricalReceipts.length > 0
+      ) {
+        for (const hSnap of ledger.autoClosedHistoricalReceipts) {
+          const existsHist = await tx.policyReceipt.findFirst({
+            where: { id: hSnap.id, agencyId },
+          });
+          if (
+            existsHist &&
+            (existsHist.paymentNotes || "").includes(HISTORICAL_PRE_CUTOFF_TAG) &&
+            !(existsHist.paymentNotes || "").includes("[recibo:")
+          ) {
+            await tx.policyReceipt.update({
+              where: { id: hSnap.id },
+              data: {
+                status: hSnap.status,
+                paidAt: hSnap.paidAt ? new Date(hSnap.paidAt) : null,
+                paidAmount: hSnap.paidAmount,
+                paymentNotes: hSnap.paymentNotes,
+              },
+            });
+            restoredReceipts += 1;
+          }
+        }
+      }
+
       // 3. Limpiar recibos pendientes generados al cambiar modalidad
       if (
         Array.isArray(ledger.createdPendingReceiptIds) &&
@@ -2974,5 +3109,270 @@ export async function ensureGrokbotV2Ready(): Promise<{
     migratedNow: true,
     rolledBackBatchesCount: pendingBatches.length,
     mappedCodesCount: provisioned.size,
+  };
+}
+
+// =========================================================================
+// SANEAMIENTO FASE 1 DE RECIBOS HISTÓRICOS PRE-CORTE Y HUÉRFANOS LA LATINO
+// =========================================================================
+
+export interface GrokbotReceiptsCleanupResult {
+  ok: true;
+  dryRun: boolean;
+  agencyId: string;
+  cutoffStartYmd: string;
+  scannedPoliciesCount: number;
+  preCutoffClosedCount: number;
+  latinoOrphansConsolidatedCount: number;
+  flaggedInCurrentYearCount: number;
+  preCutoffSamples: Array<{
+    policyNumber: string;
+    policyYear: number;
+    receiptNumber: number;
+    totalInstallments: number;
+    dueYmd: string;
+    amount: number;
+  }>;
+  latinoOrphanSamples: Array<{
+    policyNumber: string;
+    policyYear: number;
+    orphanReceiptId: string;
+    paidSlotReceiptNumber: number;
+    paidAmount: number;
+  }>;
+  flaggedInCurrentYearSamples: Array<{
+    policyNumber: string;
+    policyYear: number;
+    receiptNumber: number;
+    totalInstallments: number;
+    dueYmd: string;
+    amount: number;
+  }>;
+}
+
+export async function reconcileGrokbotHistoricalReceipts(params?: {
+  dryRun?: boolean;
+  cutoffYear?: number;
+}): Promise<GrokbotReceiptsCleanupResult> {
+  const agency = await resolveLockedAacomAgency();
+  const cutoffYear =
+    params?.cutoffYear || parseInt(getCdmxTodayYmd().slice(0, 4), 10);
+  const cutoffStartYmd = `${cutoffYear}-01-01`;
+  const dryRun = params?.dryRun !== false;
+
+  const policies = await prisma.policy.findMany({
+    where: {
+      deletedAt: null,
+      isArchived: false,
+      status: { notIn: ["CANCELADA", "TERMINADA"] },
+      OR: [{ agencyId: agency.id }, { agencyId: null, user: { agencyId: agency.id } }],
+    },
+    select: {
+      id: true,
+      policyNumber: true,
+      receipts: {
+        orderBy: [{ policyYear: "asc" }, { receiptNumber: "asc" }],
+        select: {
+          id: true,
+          receiptNumber: true,
+          totalInstallments: true,
+          policyYear: true,
+          dueDate: true,
+          amount: true,
+          paidAmount: true,
+          status: true,
+          paymentNotes: true,
+        },
+      },
+    },
+  });
+
+  const preCutoffToClose: Array<{
+    id: string;
+    dueDate: Date;
+    amount: number;
+    paymentNotes: string | null;
+    policyNumber: string;
+    policyYear: number;
+    receiptNumber: number;
+    totalInstallments: number;
+    dueYmd: string;
+  }> = [];
+
+  const latinoConsolidations: Array<{
+    policyNumber: string;
+    policyYear: number;
+    orphanReceiptId: string;
+    paid7001Id: string;
+    paidSlotReceiptNumber: number;
+    paidAmount: number;
+  }> = [];
+
+  const flaggedInCurrentYearSamples: GrokbotReceiptsCleanupResult["flaggedInCurrentYearSamples"] =
+    [];
+  let flaggedInCurrentYearCount = 0;
+
+  for (const pol of policies) {
+    const grokRealPaid = pol.receipts.filter(
+      (r) =>
+        r.status === "PAGADO" &&
+        (r.paymentNotes || "").includes("[GROKBOT:") &&
+        !(r.paymentNotes || "").includes(HISTORICAL_PRE_CUTOFF_TAG) &&
+        Number(r.paidAmount ?? r.amount ?? 0) > 0
+    );
+
+    if (grokRealPaid.length === 0) continue;
+
+    // Regla 2: Detectar huérfanos 1/1 de La Latino con pago real en slot 7001..7999 del mismo año póliza
+    const orphanIdsToRemove = new Set<string>();
+    const paidByYear7000 = new Map<number, typeof grokRealPaid>();
+    for (const r of grokRealPaid) {
+      if (r.receiptNumber >= 7001 && r.receiptNumber < 8000) {
+        if (!paidByYear7000.has(r.policyYear)) {
+          paidByYear7000.set(r.policyYear, []);
+        }
+        paidByYear7000.get(r.policyYear)!.push(r);
+      }
+    }
+
+    for (const [yr, list7000] of Array.from(paidByYear7000.entries())) {
+      if (list7000.length !== 1) continue;
+      const orphan = pol.receipts.find(
+        (r) =>
+          r.policyYear === yr &&
+          r.receiptNumber === 1 &&
+          r.totalInstallments === 1 &&
+          r.status !== "PAGADO"
+      );
+      const existingPaidSlot1 = pol.receipts.find(
+        (r) =>
+          r.policyYear === yr &&
+          r.receiptNumber === 1 &&
+          r.status === "PAGADO"
+      );
+      if (orphan && !existingPaidSlot1) {
+        const paidSlot = list7000[0];
+        orphanIdsToRemove.add(orphan.id);
+        latinoConsolidations.push({
+          policyNumber: pol.policyNumber,
+          policyYear: yr,
+          orphanReceiptId: orphan.id,
+          paid7001Id: paidSlot.id,
+          paidSlotReceiptNumber: paidSlot.receiptNumber,
+          paidAmount: Number(paidSlot.paidAmount ?? paidSlot.amount ?? 0),
+        });
+      }
+    }
+
+    // Regla 1: Recibos regulares anteriores superados por un pago GrokBot posterior
+    let maxGrokPaidPolicyYear = 0;
+    const maxGrokPaidReceiptByYear = new Map<number, number>();
+    for (const r of grokRealPaid) {
+      if (r.receiptNumber < 1 || r.receiptNumber > r.totalInstallments) continue;
+      if (r.policyYear > maxGrokPaidPolicyYear) {
+        maxGrokPaidPolicyYear = r.policyYear;
+      }
+      const prevMax = maxGrokPaidReceiptByYear.get(r.policyYear) || 0;
+      if (r.receiptNumber > prevMax) {
+        maxGrokPaidReceiptByYear.set(r.policyYear, r.receiptNumber);
+      }
+    }
+
+    if (maxGrokPaidPolicyYear === 0) continue;
+
+    for (const r of pol.receipts) {
+      if (orphanIdsToRemove.has(r.id)) continue;
+      if (r.status === "PAGADO") continue;
+      if (r.receiptNumber < 1 || r.receiptNumber > r.totalInstallments) continue;
+
+      const isSuperseded =
+        r.policyYear < maxGrokPaidPolicyYear ||
+        r.receiptNumber < (maxGrokPaidReceiptByYear.get(r.policyYear) || 0);
+      if (!isSuperseded) continue;
+
+      const dueYmd = toYmdKey(r.dueDate) || "";
+      if (dueYmd && dueYmd < cutoffStartYmd) {
+        preCutoffToClose.push({
+          id: r.id,
+          dueDate: r.dueDate,
+          amount: r.amount,
+          paymentNotes: r.paymentNotes,
+          policyNumber: pol.policyNumber,
+          policyYear: r.policyYear,
+          receiptNumber: r.receiptNumber,
+          totalInstallments: r.totalInstallments,
+          dueYmd,
+        });
+      } else {
+        flaggedInCurrentYearCount += 1;
+        if (flaggedInCurrentYearSamples.length < 20) {
+          flaggedInCurrentYearSamples.push({
+            policyNumber: pol.policyNumber,
+            policyYear: r.policyYear,
+            receiptNumber: r.receiptNumber,
+            totalInstallments: r.totalInstallments,
+            dueYmd,
+            amount: r.amount,
+          });
+        }
+      }
+    }
+  }
+
+  if (!dryRun) {
+    const closeTag = `Cerrado automático previo al corte ${cutoffStartYmd} ${HISTORICAL_PRE_CUTOFF_TAG} [GROKBOT_CLEANUP]`;
+    for (const item of preCutoffToClose) {
+      await prisma.policyReceipt.update({
+        where: { id: item.id },
+        data: {
+          status: "PAGADO",
+          paidAt: item.dueDate,
+          paidAmount: item.amount,
+          adminApproved: true,
+          paymentNotes: item.paymentNotes
+            ? `${item.paymentNotes} | ${closeTag}`
+            : closeTag,
+        },
+      });
+    }
+
+    for (const cons of latinoConsolidations) {
+      await prisma.$transaction(async (tx) => {
+        await tx.policyReceipt.delete({
+          where: { id: cons.orphanReceiptId },
+        });
+        await tx.policyReceipt.update({
+          where: { id: cons.paid7001Id },
+          data: { receiptNumber: 1 },
+        });
+      });
+    }
+  }
+
+  return {
+    ok: true,
+    dryRun,
+    agencyId: agency.id,
+    cutoffStartYmd,
+    scannedPoliciesCount: policies.length,
+    preCutoffClosedCount: preCutoffToClose.length,
+    latinoOrphansConsolidatedCount: latinoConsolidations.length,
+    flaggedInCurrentYearCount,
+    preCutoffSamples: preCutoffToClose.slice(0, 20).map((x) => ({
+      policyNumber: x.policyNumber,
+      policyYear: x.policyYear,
+      receiptNumber: x.receiptNumber,
+      totalInstallments: x.totalInstallments,
+      dueYmd: x.dueYmd,
+      amount: x.amount,
+    })),
+    latinoOrphanSamples: latinoConsolidations.slice(0, 20).map((x) => ({
+      policyNumber: x.policyNumber,
+      policyYear: x.policyYear,
+      orphanReceiptId: x.orphanReceiptId,
+      paidSlotReceiptNumber: x.paidSlotReceiptNumber,
+      paidAmount: x.paidAmount,
+    })),
+    flaggedInCurrentYearSamples,
   };
 }

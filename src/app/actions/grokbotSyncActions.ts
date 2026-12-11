@@ -15,6 +15,7 @@ import {
   normalizeIncomingGrokbotPayload,
   previewRollbackByDateRange,
   provisionAllKnownBridgeAgents,
+  reconcileGrokbotHistoricalReceipts,
   resolveLockedAacomAgency,
   rollbackBatchById,
   rollbackByDateRange,
@@ -527,6 +528,40 @@ export async function syncGrokbotLiteAgentsAction() {
     return {
       success: false,
       message: err?.message || "Error sincronizando claves y perfiles AGENTE_LITE.",
+    };
+  }
+}
+
+export async function previewGrokbotReceiptsCleanupAction() {
+  try {
+    await verifyAacomExclusiveAdmin();
+    const preview = await reconcileGrokbotHistoricalReceipts({ dryRun: true });
+    return { success: true, preview };
+  } catch (err: any) {
+    console.error("previewGrokbotReceiptsCleanupAction error:", err);
+    return {
+      success: false,
+      message: err?.message || "No se pudo previsualizar el saneamiento de recibos.",
+    };
+  }
+}
+
+export async function executeGrokbotReceiptsCleanupAction() {
+  try {
+    await verifyAacomExclusiveAdmin();
+    const summary = await reconcileGrokbotHistoricalReceipts({ dryRun: false });
+    if (
+      summary.preCutoffClosedCount > 0 ||
+      summary.latinoOrphansConsolidatedCount > 0
+    ) {
+      revalidateProductionPaths();
+    }
+    return { success: true, summary };
+  } catch (err: any) {
+    console.error("executeGrokbotReceiptsCleanupAction error:", err);
+    return {
+      success: false,
+      message: err?.message || "Error aplicando saneamiento de recibos históricos.",
     };
   }
 }

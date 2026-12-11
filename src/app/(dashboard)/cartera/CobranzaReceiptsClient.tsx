@@ -24,6 +24,8 @@ import {
   RotateCcw,
   TrendingUp,
   User,
+  Search,
+  Clock,
 } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -43,7 +45,12 @@ export default function CobranzaReceiptsClient({
   policies: any[];
   isAdmin: boolean;
 }) {
-  const [userSelectedTab, setUserSelectedTab] = useState<"GRACIA" | "PROXIMOS" | "PAGADOS" | null>(null);
+  const [userSelectedTab, setUserSelectedTab] = useState<
+    "GRACIA" | "CONFIRMAR" | "PROXIMOS" | "PAGADOS" | null
+  >(null);
+  const [searchQuery, setSearchQuery] = useState<string>("");
+  const [insurerFilter, setInsurerFilter] = useState<string>("ALL");
+  const [agentFilter, setAgentFilter] = useState<string>("ALL");
   const [selectedReceipt, setSelectedReceipt] = useState<any | null>(null);
   const [paidDate, setPaidDate] = useState<string>(() => toDateInputValue(new Date()));
   const [paidAmountInput, setPaidAmountInput] = useState<string>("");
@@ -62,39 +69,116 @@ export default function CobranzaReceiptsClient({
         continue;
       }
       const receipts = policy.receipts || [];
+      let maxConfirmedYear = 0;
+      const maxConfirmedByYear = new Map<number, number>();
+      for (const r of receipts) {
+        if (
+          r.status === "PAGADO" &&
+          !(r.paymentNotes || "").includes("[HISTORICO_PRE_CORTE]") &&
+          r.receiptNumber >= 1 &&
+          r.receiptNumber <= r.totalInstallments
+        ) {
+          if (r.policyYear > maxConfirmedYear) maxConfirmedYear = r.policyYear;
+          const prevMax = maxConfirmedByYear.get(r.policyYear) || 0;
+          if (r.receiptNumber > prevMax) {
+            maxConfirmedByYear.set(r.policyYear, r.receiptNumber);
+          }
+        }
+      }
+
       for (const r of receipts) {
         const live = computeReceiptLiveStatus(r);
+        const hasLaterPaidReceipt =
+          r.status !== "PAGADO" &&
+          r.receiptNumber >= 1 &&
+          r.receiptNumber <= r.totalInstallments &&
+          maxConfirmedYear > 0 &&
+          (r.policyYear < maxConfirmedYear ||
+            r.receiptNumber < (maxConfirmedByYear.get(r.policyYear) || 0));
+
         list.push({
           ...r,
           policy,
           live,
+          hasLaterPaidReceipt,
         });
       }
     }
     return list;
   }, [policies]);
 
-  const graceAndConfirmReceipts = useMemo(
+  const insurerOptions = useMemo(() => {
+    const set = new Set<string>();
+    for (const r of allReceipts) {
+      const comp = (r.policy?.insuranceCompany || "").trim();
+      if (comp) set.add(comp);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b, "es"));
+  }, [allReceipts]);
+
+  const agentOptions = useMemo(() => {
+    const set = new Set<string>();
+    for (const r of allReceipts) {
+      const ag = (r.policy?.user?.name || "").trim();
+      if (ag) set.add(ag);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b, "es"));
+  }, [allReceipts]);
+
+  const filteredReceipts = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return allReceipts.filter((r) => {
+      if (insurerFilter !== "ALL") {
+        const comp = (r.policy?.insuranceCompany || "").trim();
+        if (comp !== insurerFilter) return false;
+      }
+      if (isAdmin && agentFilter !== "ALL") {
+        const ag = (r.policy?.user?.name || "").trim();
+        if (ag !== agentFilter) return false;
+      }
+      if (q) {
+        const clientName = (
+          r.policy?.contractor ||
+          r.policy?.client?.name ||
+          ""
+        ).toLowerCase();
+        const polNum = (r.policy?.policyNumber || "").toLowerCase();
+        if (!clientName.includes(q) && !polNum.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [allReceipts, insurerFilter, agentFilter, isAdmin, searchQuery]);
+
+  const graceReceipts = useMemo(
     () =>
-      allReceipts
-        .filter(
-          (r) => r.live.liveStatus === "EN_GRACIA" || r.live.liveStatus === "POR_CONFIRMAR"
-        )
-        .sort((a, b) => b.live.daysSinceDue - a.live.daysSinceDue),
-    [allReceipts]
+      filteredReceipts
+        .filter((r) => r.live.liveStatus === "EN_GRACIA")
+        .sort(
+          (a, b) =>
+            (a.live.daysLeftInGrace ?? 30) - (b.live.daysLeftInGrace ?? 30)
+        ),
+    [filteredReceipts]
+  );
+
+  const toConfirmReceipts = useMemo(
+    () =>
+      filteredReceipts
+        .filter((r) => r.live.liveStatus === "POR_CONFIRMAR")
+        .sort((a, b) => a.live.daysSinceDue - b.live.daysSinceDue),
+    [filteredReceipts]
   );
 
   const upcomingReceipts = useMemo(
     () =>
-      allReceipts
+      filteredReceipts
         .filter((r) => r.live.liveStatus === "PROXIMO")
         .sort((a, b) => a.live.daysUntilDue - b.live.daysUntilDue),
-    [allReceipts]
+    [filteredReceipts]
   );
 
   const paidReceipts = useMemo(
     () =>
-      allReceipts
+      filteredReceipts
         .filter((r) => r.live.liveStatus === "PAGADO")
         .sort((a, b) => {
           const tA = a.paidAt ? new Date(a.paidAt).getTime() : 0;
@@ -102,30 +186,41 @@ export default function CobranzaReceiptsClient({
           return tB - tA;
         })
         .slice(0, 30),
-    [allReceipts]
+    [filteredReceipts]
   );
 
-  // Seleccionar automáticamente la primera pestaña con pendientes si el asesor no ha hecho clic
-  const activeTab: "GRACIA" | "PROXIMOS" | "PAGADOS" =
+  // Seleccionar automáticamente la primera pestaña prioritaria con pendientes si el asesor no ha hecho clic
+  const activeTab: "GRACIA" | "CONFIRMAR" | "PROXIMOS" | "PAGADOS" =
     userSelectedTab ??
-    (graceAndConfirmReceipts.length > 0
+    (graceReceipts.length > 0
       ? "GRACIA"
       : upcomingReceipts.length > 0
       ? "PROXIMOS"
+      : toConfirmReceipts.length > 0
+      ? "CONFIRMAR"
       : "GRACIA");
 
-  const setActiveTab = (tab: "GRACIA" | "PROXIMOS" | "PAGADOS") => {
+  const setActiveTab = (
+    tab: "GRACIA" | "CONFIRMAR" | "PROXIMOS" | "PAGADOS"
+  ) => {
     setUserSelectedTab(tab);
   };
 
   const currentList =
     activeTab === "GRACIA"
-      ? graceAndConfirmReceipts
+      ? graceReceipts
+      : activeTab === "CONFIRMAR"
+      ? toConfirmReceipts
       : activeTab === "PROXIMOS"
       ? upcomingReceipts
       : paidReceipts;
 
-  const totalGraceAmount = graceAndConfirmReceipts.reduce(
+  const totalGraceAmount = graceReceipts.reduce(
+    (acc, r) => acc + (r.amount || 0),
+    0
+  );
+
+  const totalConfirmAmount = toConfirmReceipts.reduce(
     (acc, r) => acc + (r.amount || 0),
     0
   );
@@ -222,12 +317,28 @@ export default function CobranzaReceiptsClient({
               className="text-xs h-8 gap-1.5"
             >
               <AlertTriangle className="w-3.5 h-3.5 text-amber-500" />
-              En Gracia / Confirmar
+              En Gracia Hoy (0–30d)
               <Badge
                 variant={activeTab === "GRACIA" ? "secondary" : "outline"}
                 className="ml-1 px-1.5 py-0 text-[10px]"
               >
-                {graceAndConfirmReceipts.length}
+                {graceReceipts.length}
+              </Badge>
+            </Button>
+
+            <Button
+              size="sm"
+              variant={activeTab === "CONFIRMAR" ? "default" : "ghost"}
+              onClick={() => setActiveTab("CONFIRMAR")}
+              className="text-xs h-8 gap-1.5"
+            >
+              <Clock className="w-3.5 h-3.5 text-orange-500" />
+              Por Confirmar (+30d)
+              <Badge
+                variant={activeTab === "CONFIRMAR" ? "secondary" : "outline"}
+                className="ml-1 px-1.5 py-0 text-[10px]"
+              >
+                {toConfirmReceipts.length}
               </Badge>
             </Button>
 
@@ -265,27 +376,77 @@ export default function CobranzaReceiptsClient({
           </div>
         </div>
 
-        {/* Resumen monetario rápido de la pestaña */}
-        <div className="flex flex-wrap items-center gap-4 pt-2 text-xs text-muted-foreground">
-          <span>
-            En Periodo de Gracia / Por Confirmar:{" "}
-            <strong className="text-amber-600 dark:text-amber-400">
-              {new Intl.NumberFormat("es-MX", {
-                style: "currency",
-                currency: "MXN",
-              }).format(totalGraceAmount)}
-            </strong>
-          </span>
-          <span>•</span>
-          <span>
-            Por cobrar en próximos 30 días:{" "}
-            <strong className="text-blue-600 dark:text-blue-400">
-              {new Intl.NumberFormat("es-MX", {
-                style: "currency",
-                currency: "MXN",
-              }).format(totalUpcomingAmount)}
-            </strong>
-          </span>
+        {/* Filtros rápidos + Resumen monetario de la bandeja */}
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pt-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-muted-foreground absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <Input
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Cliente o póliza..."
+                className="h-8 text-xs pl-8 w-[190px]"
+              />
+            </div>
+            <select
+              value={insurerFilter}
+              onChange={(e) => setInsurerFilter(e.target.value)}
+              className="h-8 text-xs rounded-md border bg-background px-2.5"
+            >
+              <option value="ALL">Todas las aseguradoras</option>
+              {insurerOptions.map((comp) => (
+                <option key={comp} value={comp}>
+                  {comp}
+                </option>
+              ))}
+            </select>
+            {isAdmin && agentOptions.length > 1 && (
+              <select
+                value={agentFilter}
+                onChange={(e) => setAgentFilter(e.target.value)}
+                className="h-8 text-xs rounded-md border bg-background px-2.5 max-w-[210px]"
+              >
+                <option value="ALL">Todos los agentes</option>
+                {agentOptions.map((ag) => (
+                  <option key={ag} value={ag}>
+                    {ag}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
+            <span>
+              En Gracia (0–30d):{" "}
+              <strong className="text-amber-600 dark:text-amber-400">
+                {new Intl.NumberFormat("es-MX", {
+                  style: "currency",
+                  currency: "MXN",
+                }).format(totalGraceAmount)}
+              </strong>
+            </span>
+            <span>•</span>
+            <span>
+              Por Confirmar (+30d):{" "}
+              <strong className="text-orange-600 dark:text-orange-400">
+                {new Intl.NumberFormat("es-MX", {
+                  style: "currency",
+                  currency: "MXN",
+                }).format(totalConfirmAmount)}
+              </strong>
+            </span>
+            <span>•</span>
+            <span>
+              Próximos 30d:{" "}
+              <strong className="text-blue-600 dark:text-blue-400">
+                {new Intl.NumberFormat("es-MX", {
+                  style: "currency",
+                  currency: "MXN",
+                }).format(totalUpcomingAmount)}
+              </strong>
+            </span>
+          </div>
         </div>
       </CardHeader>
 
@@ -295,7 +456,12 @@ export default function CobranzaReceiptsClient({
             <CheckCircle2 className="w-10 h-10 mb-2 text-emerald-500/40" />
             {activeTab === "GRACIA" && (
               <p className="text-sm">
-                ¡Excelente! No tienes recibos vencidos ni en periodo de gracia pendientes de pago.
+                ¡Excelente! No tienes recibos dentro de su periodo de gracia hoy (0–30 días).
+              </p>
+            )}
+            {activeTab === "CONFIRMAR" && (
+              <p className="text-sm">
+                No tienes recibos vencidos (+30 días) pendientes de confirmación.
               </p>
             )}
             {activeTab === "PROXIMOS" && (
@@ -363,6 +529,15 @@ export default function CobranzaReceiptsClient({
                       >
                         {r.live.label}
                       </Badge>
+                      {r.hasLaterPaidReceipt && (
+                        <Badge
+                          variant="outline"
+                          className="text-[10px] bg-teal-500/10 text-teal-700 dark:text-teal-300 border-teal-500/30"
+                          title="Ya existe un recibo posterior confirmado como pagado en esta misma póliza"
+                        >
+                          Posiblemente cubierto (recibo posterior pagado)
+                        </Badge>
+                      )}
                       {isComputable && r.live.liveStatus !== "PAGADO" && (
                         <Badge
                           variant="secondary"

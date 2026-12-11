@@ -22,6 +22,8 @@ import {
 import {
   generateOrRotateGrokbotIngestKey,
   getGrokbotBridgeDashboard,
+  previewGrokbotReceiptsCleanupAction,
+  executeGrokbotReceiptsCleanupAction,
   previewGrokbotRollbackByDateAction,
   executeGrokbotRollbackByDateAction,
   executeGrokbotRollbackBatchAction,
@@ -149,6 +151,9 @@ export default function GrokbotBridgePanel({ onDataMutated }: GrokbotBridgePanel
     "appliedDateStr"
   );
   const [rbPreview, setRbPreview] = useState<any>(null);
+
+  // Saneamiento Fase 1 de Recibos Históricos Pre-Corte
+  const [cleanupPreview, setCleanupPreview] = useState<any>(null);
 
   // Local Agent Mapping Drafts
   const [draftUserByMapId, setDraftUserByMapId] = useState<Record<string, string>>({});
@@ -365,6 +370,54 @@ export default function GrokbotBridgePanel({ onDataMutated }: GrokbotBridgePanel
         setRbPreview(res.preview);
       } else {
         setFeedback({ type: "error", text: res.message || "Error en previsualización" });
+      }
+    });
+  };
+
+  const handlePreviewReceiptsCleanup = () => {
+    setCleanupPreview(null);
+    startTransition(async () => {
+      const res = await previewGrokbotReceiptsCleanupAction();
+      if (res.success && res.preview) {
+        setCleanupPreview(res.preview);
+      } else {
+        setFeedback({
+          type: "error",
+          text: res.message || "Error previsualizando saneamiento de recibos.",
+        });
+      }
+    });
+  };
+
+  const handleExecuteReceiptsCleanup = () => {
+    if (!cleanupPreview) return;
+    const totalToClean =
+      (cleanupPreview.preCutoffClosedCount || 0) +
+      (cleanupPreview.latinoOrphansConsolidatedCount || 0);
+    if (totalToClean === 0) return;
+    if (
+      !confirm(
+        `Se cerrarán ${cleanupPreview.preCutoffClosedCount} recibos históricos previos a ${cleanupPreview.cutoffStartYmd} con fecha de vencimiento histórica y se consolidarán ${cleanupPreview.latinoOrphansConsolidatedCount} huérfanos de La Latinoamericana (0 impacto en tu PPC actual). ¿Continuar?`
+      )
+    ) {
+      return;
+    }
+    startTransition(async () => {
+      const res = await executeGrokbotReceiptsCleanupAction();
+      if (res.success && res.summary) {
+        const s = res.summary;
+        setCleanupPreview(null);
+        setFeedback({
+          type: "success",
+          text: `Saneamiento aplicado: ${s.preCutoffClosedCount} recibos históricos pre-${s.cutoffStartYmd} cerrados y ${s.latinoOrphansConsolidatedCount} huérfanos de La Latino consolidados (0 impacto en PPC). Quedan ${s.flaggedInCurrentYearCount} recibos del año en curso marcados como posiblemente cubiertos en Cobranza.`,
+        });
+        await loadDashboard();
+        onDataMutated?.();
+      } else {
+        setFeedback({
+          type: "error",
+          text: res.message || "Error ejecutando saneamiento de recibos.",
+        });
       }
     });
   };
@@ -753,6 +806,101 @@ export default function GrokbotBridgePanel({ onDataMutated }: GrokbotBridgePanel
                   <Badge variant="outline" className="text-slate-500">
                     Sin movimientos aplicados en esas fechas
                   </Badge>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* 2B. SANEAMIENTO DE RECIBOS HISTÓRICOS PRE-CORTE (FASE 1) */}
+          <div className="p-4 rounded-xl border border-teal-200 dark:border-teal-900/60 bg-teal-50/40 dark:bg-teal-950/15 space-y-3">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="h-4 w-4 text-teal-600" />
+                <span className="text-sm font-black text-teal-900 dark:text-teal-200">
+                  Saneamiento de Recibos Históricos Pre-Corte (Fase 1)
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={isPending}
+                  onClick={handlePreviewReceiptsCleanup}
+                  className="h-8 text-xs font-bold border-teal-300 text-teal-800 bg-white hover:bg-teal-50 dark:bg-zinc-900 dark:text-teal-300"
+                >
+                  Previsualizar Limpieza
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={
+                    isPending ||
+                    !cleanupPreview ||
+                    (cleanupPreview.preCutoffClosedCount || 0) +
+                      (cleanupPreview.latinoOrphansConsolidatedCount || 0) ===
+                      0
+                  }
+                  onClick={handleExecuteReceiptsCleanup}
+                  className="h-8 text-xs font-black bg-teal-700 hover:bg-teal-800 text-white"
+                >
+                  <CheckCircle2 className="h-3.5 w-3.5 mr-1.5" />
+                  Aplicar Limpieza Segura (0 impacto en PPC)
+                </Button>
+              </div>
+            </div>
+            <p className="text-[11px] text-teal-800 dark:text-teal-300">
+              Cierra recibos anteriores a 2026 ya superados por pagos de GrokBot (con fecha histórica,
+              sin sumar al PPC 2026) y consolida recibos huérfanos 1/1 de La Latinoamericana. Recibos
+              vencidos dentro de 2026 nunca se auto-cierran.
+            </p>
+
+            {cleanupPreview && (
+              <div className="p-3 rounded-lg bg-white dark:bg-zinc-900 border border-teal-200 dark:border-teal-800 space-y-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-bold text-teal-900 dark:text-teal-200">
+                    Diagnóstico sobre {cleanupPreview.scannedPoliciesCount} pólizas activas (corte{" "}
+                    {cleanupPreview.cutoffStartYmd}):
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    <Badge className="bg-teal-100 text-teal-900 border border-teal-300">
+                      Pre-{cleanupPreview.cutoffStartYmd.slice(0, 4)} a cerrar:{" "}
+                      {cleanupPreview.preCutoffClosedCount}
+                    </Badge>
+                    <Badge className="bg-indigo-100 text-indigo-900 border border-indigo-300">
+                      Huérfanos La Latino: {cleanupPreview.latinoOrphansConsolidatedCount}
+                    </Badge>
+                    <Badge className="bg-amber-100 text-amber-900 border border-amber-300">
+                      {cleanupPreview.cutoffStartYmd.slice(0, 4)} con aviso (sin tocar):{" "}
+                      {cleanupPreview.flaggedInCurrentYearCount}
+                    </Badge>
+                  </div>
+                </div>
+
+                {cleanupPreview.preCutoffSamples?.length > 0 && (
+                  <div className="text-[11px] text-slate-600 dark:text-zinc-400">
+                    <span className="font-bold">Muestra históricos pre-corte: </span>
+                    {cleanupPreview.preCutoffSamples
+                      .slice(0, 5)
+                      .map(
+                        (s: any) =>
+                          `${s.policyNumber} (R${s.receiptNumber}/${s.totalInstallments} Año ${s.policyYear}, ${s.dueYmd})`
+                      )
+                      .join(" · ")}
+                  </div>
+                )}
+
+                {cleanupPreview.latinoOrphanSamples?.length > 0 && (
+                  <div className="text-[11px] text-slate-600 dark:text-zinc-400">
+                    <span className="font-bold">Muestra huérfanos La Latino: </span>
+                    {cleanupPreview.latinoOrphanSamples
+                      .slice(0, 5)
+                      .map(
+                        (s: any) =>
+                          `${s.policyNumber} (Año ${s.policyYear}: slot ${s.paidSlotReceiptNumber} → 1/1)`
+                      )
+                      .join(" · ")}
+                  </div>
                 )}
               </div>
             )}
