@@ -1,8 +1,8 @@
 "use client"
 
-import React, { useState, useRef, useEffect } from "react"
+import React, { useState, useRef, useEffect, useMemo } from "react"
 import * as XLSX from "xlsx"
-import { saveCotizacion, getCotizaciones, getUdiSetting, getAgents } from "@/app/actions"
+import { saveCotizacion, getCotizaciones, getCotizacionDetail, getUdiSetting, getAgents } from "@/app/actions"
 import { 
   FileSpreadsheet, 
   Upload, 
@@ -20,7 +20,13 @@ import {
   CheckSquare,
   Sparkles,
   Download,
-  RefreshCw
+  RefreshCw,
+  Search,
+  Calendar,
+  X,
+  Loader2,
+  User,
+  ArrowUpDown
 } from "lucide-react"
 
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
@@ -28,6 +34,14 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "@/components/ui/accordion"
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog"
 
 // Recharts imports inside client component
 import {
@@ -82,6 +96,32 @@ const isUniversalProduct = (producto?: string | null) =>
 const isPprProduct = (producto?: string | null) =>
   Boolean(producto && producto.includes("PPR"))
 
+const normalizeSearchText = (val: unknown) =>
+  String(val ?? "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .trim()
+
+const toCdmxYmd = (input: Date | string) => {
+  const d = input instanceof Date ? input : new Date(input)
+  if (isNaN(d.getTime())) return ""
+  return d.toLocaleDateString("en-CA", { timeZone: "America/Mexico_City" })
+}
+
+const formatYmdShort = (ymd: string) => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(ymd)) return ymd
+  const [y, m, d] = ymd.split("-")
+  return `${d}/${m}/${y}`
+}
+
+const parseCurrencyFilterValue = (raw: string): number | null => {
+  const cleaned = raw.replace(/[^0-9.]/g, "").trim()
+  if (!cleaned) return null
+  const num = Number(cleaned)
+  return Number.isFinite(num) ? num : null
+}
+
 const getDefaultProductConfig = (quoterSettings: any) => {
   if (quoterSettings?.quoterEnableVPL !== false) {
     return { producto: "VPL", duracion: "15", formaDePagoCotizada: "Anual" }
@@ -119,23 +159,22 @@ export default function CotizadorPage({
   const [viewMode, setViewMode] = useState<'MENU' | 'HISTORY' | 'EDITOR'>(printMode ? 'EDITOR' : 'MENU')
   const [historyList, setHistoryList] = useState<any[]>([])
   const [loadingHistory, setLoadingHistory] = useState(false)
+  const [loadingQuoteId, setLoadingQuoteId] = useState<string | null>(null)
 
-  // Month filter for history
-  const generateLast6Months = () => {
-    const months = [{ value: 'all', label: 'Todo el Histórico' }];
-    const now = new Date();
-    for (let i = 0; i < 6; i++) {
-      const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
-      months.push({
-        value: `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`,
-        label: d.toLocaleDateString('es-MX', { month: 'long', year: 'numeric' }).replace(/^\w/, c => c.toUpperCase())
-      });
-    }
-    return months;
-  };
-
-  const availableMonths = generateLast6Months();
-  const [selectedMonth, setSelectedMonth] = useState(availableMonths[0].value);
+  // Search & filters for history
+  const [historySearch, setHistorySearch] = useState("")
+  const [selectedProduct, setSelectedProduct] = useState("ALL")
+  const [selectedAgent, setSelectedAgent] = useState("ALL")
+  const [minPrima, setMinPrima] = useState("")
+  const [maxPrima, setMaxPrima] = useState("")
+  const [dateFrom, setDateFrom] = useState("")
+  const [dateTo, setDateTo] = useState("")
+  const [dateModalOpen, setDateModalOpen] = useState(false)
+  const [draftDateFrom, setDraftDateFrom] = useState("")
+  const [draftDateTo, setDraftDateTo] = useState("")
+  const [historySort, setHistorySort] = useState<
+    "DATE_DESC" | "PRIMA_DESC" | "PRIMA_ASC" | "AHORRO_DESC" | "CLIENT_ASC"
+  >("DATE_DESC")
 
   // Step navigation state
   const [step, setStep] = useState<number>(printMode ? 4 : 1)
@@ -780,24 +819,231 @@ export default function CotizadorPage({
 
   const fetchHistory = async () => {
     setLoadingHistory(true)
-    const res = await getCotizaciones()
-    if (res.success) {
-      setHistoryList(res.cotizaciones || [])
+    try {
+      const res = await getCotizaciones({ limitTo30Days: false, excludeHeavyBlobs: true })
+      if (res.success) {
+        setHistoryList(res.cotizaciones || [])
+      }
+    } finally {
+      setLoadingHistory(false)
     }
-    setLoadingHistory(false)
   }
 
-  const loadHistoryRecord = (record: any) => {
-    const parsedCov = record.coberturas ? JSON.parse(record.coberturas) : {}
+  const historyProductOptions = useMemo(() => {
+    const set = new Set<string>()
+    for (const cot of historyList) {
+      const prod = String(cot?.producto || "").trim()
+      if (prod) set.add(prod)
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b, "es"))
+  }, [historyList])
+
+  const historyAgentOptions = useMemo(() => {
+    const set = new Set<string>()
+    for (const cot of historyList) {
+      const ag = String(cot?.agente || "").trim()
+      if (ag) set.add(ag)
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b, "es"))
+  }, [historyList])
+
+  const showAgentColumn = historyAgentOptions.length > 1
+
+  const hasActiveHistoryFilters = Boolean(
+    historySearch.trim() ||
+      selectedProduct !== "ALL" ||
+      selectedAgent !== "ALL" ||
+      minPrima.trim() ||
+      maxPrima.trim() ||
+      dateFrom ||
+      dateTo ||
+      historySort !== "DATE_DESC"
+  )
+
+  const clearAllHistoryFilters = () => {
+    setHistorySearch("")
+    setSelectedProduct("ALL")
+    setSelectedAgent("ALL")
+    setMinPrima("")
+    setMaxPrima("")
+    setDateFrom("")
+    setDateTo("")
+    setHistorySort("DATE_DESC")
+  }
+
+  const filteredHistory = useMemo(() => {
+    const q = normalizeSearchText(historySearch)
+    const minVal = parseCurrencyFilterValue(minPrima)
+    const maxVal = parseCurrencyFilterValue(maxPrima)
+
+    const matched = historyList.filter((cot) => {
+      if (selectedProduct !== "ALL" && String(cot?.producto || "").trim() !== selectedProduct) {
+        return false
+      }
+      if (selectedAgent !== "ALL" && String(cot?.agente || "").trim() !== selectedAgent) {
+        return false
+      }
+
+      const prima = Number(cot?.primaAnual) || 0
+      if (minVal !== null && prima < minVal) return false
+      if (maxVal !== null && prima > maxVal) return false
+
+      if (dateFrom || dateTo) {
+        const ymd = toCdmxYmd(cot.createdAt)
+        if (!ymd) return false
+        if (dateFrom && ymd < dateFrom) return false
+        if (dateTo && ymd > dateTo) return false
+      }
+
+      if (q) {
+        const haystack = [
+          cot?.cliente,
+          cot?.telefono,
+          cot?.producto,
+          cot?.agente,
+        ]
+          .map(normalizeSearchText)
+          .join(" ")
+        if (!haystack.includes(q)) return false
+      }
+
+      return true
+    })
+
+    return [...matched].sort((a, b) => {
+      if (historySort === "PRIMA_DESC") {
+        return (Number(b?.primaAnual) || 0) - (Number(a?.primaAnual) || 0)
+      }
+      if (historySort === "PRIMA_ASC") {
+        return (Number(a?.primaAnual) || 0) - (Number(b?.primaAnual) || 0)
+      }
+      if (historySort === "AHORRO_DESC") {
+        return (Number(b?.ahorro) || 0) - (Number(a?.ahorro) || 0)
+      }
+      if (historySort === "CLIENT_ASC") {
+        return String(a?.cliente || "").localeCompare(String(b?.cliente || ""), "es", {
+          sensitivity: "base",
+        })
+      }
+      return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    })
+  }, [
+    historyList,
+    historySearch,
+    selectedProduct,
+    selectedAgent,
+    minPrima,
+    maxPrima,
+    dateFrom,
+    dateTo,
+    historySort,
+  ])
+
+  const openDateModal = () => {
+    setDraftDateFrom(dateFrom)
+    setDraftDateTo(dateTo)
+    setDateModalOpen(true)
+  }
+
+  const applyDatePreset = (
+    preset: "ALL" | "TODAY" | "7D" | "30D" | "THIS_MONTH" | "PREV_MONTH" | "THIS_YEAR"
+  ) => {
+    if (preset === "ALL") {
+      setDraftDateFrom("")
+      setDraftDateTo("")
+      return
+    }
+    const todayYmd = toCdmxYmd(new Date())
+    const [yStr, mStr, dStr] = todayYmd.split("-")
+    const y = parseInt(yStr, 10)
+    const m = parseInt(mStr, 10) - 1
+    const d = parseInt(dStr, 10)
+    const todayUtc = new Date(Date.UTC(y, m, d, 12, 0, 0))
+    const fmt = (dt: Date) => dt.toISOString().slice(0, 10)
+
+    if (preset === "TODAY") {
+      setDraftDateFrom(todayYmd)
+      setDraftDateTo(todayYmd)
+    } else if (preset === "7D") {
+      const start = new Date(todayUtc)
+      start.setUTCDate(start.getUTCDate() - 6)
+      setDraftDateFrom(fmt(start))
+      setDraftDateTo(todayYmd)
+    } else if (preset === "30D") {
+      const start = new Date(todayUtc)
+      start.setUTCDate(start.getUTCDate() - 29)
+      setDraftDateFrom(fmt(start))
+      setDraftDateTo(todayYmd)
+    } else if (preset === "THIS_MONTH") {
+      setDraftDateFrom(`${yStr}-${mStr}-01`)
+      setDraftDateTo(todayYmd)
+    } else if (preset === "PREV_MONTH") {
+      const firstPrev = new Date(Date.UTC(y, m - 1, 1, 12, 0, 0))
+      const lastPrev = new Date(Date.UTC(y, m, 0, 12, 0, 0))
+      setDraftDateFrom(fmt(firstPrev))
+      setDraftDateTo(fmt(lastPrev))
+    } else if (preset === "THIS_YEAR") {
+      setDraftDateFrom(`${yStr}-01-01`)
+      setDraftDateTo(todayYmd)
+    }
+  }
+
+  const applyDraftDateRange = () => {
+    let from = draftDateFrom.trim()
+    let to = draftDateTo.trim()
+    if (from && to && from > to) {
+      ;[from, to] = [to, from]
+    }
+    setDateFrom(from)
+    setDateTo(to)
+    setDateModalOpen(false)
+  }
+
+  const dateFilterButtonLabel = useMemo(() => {
+    if (dateFrom && dateTo) {
+      return dateFrom === dateTo
+        ? formatYmdShort(dateFrom)
+        : `${formatYmdShort(dateFrom)} – ${formatYmdShort(dateTo)}`
+    }
+    if (dateFrom) return `Desde ${formatYmdShort(dateFrom)}`
+    if (dateTo) return `Hasta ${formatYmdShort(dateTo)}`
+    return "Rango de fechas"
+  }, [dateFrom, dateTo])
+
+  const loadHistoryRecord = async (record: any) => {
+    let targetRecord = record
+    if (!targetRecord.projectionData) {
+      setLoadingQuoteId(targetRecord.id)
+      try {
+        const detail = await getCotizacionDetail(targetRecord.id)
+        if (!detail.success || !detail.projectionData) {
+          alert(detail.message || "No se pudo cargar el detalle de la cotización.")
+          return
+        }
+        targetRecord = {
+          ...targetRecord,
+          coberturas: detail.coberturas,
+          projectionData: detail.projectionData,
+        }
+      } catch (err) {
+        console.error("Error cargando detalle de cotización:", err)
+        alert("No se pudo cargar el detalle de la cotización.")
+        return
+      } finally {
+        setLoadingQuoteId(null)
+      }
+    }
+
+    const parsedCov = targetRecord.coberturas ? JSON.parse(targetRecord.coberturas) : {}
     setFormData({
-      cliente: record.cliente,
-      agente: record.agente,
-      telefono: record.telefono,
-      producto: record.producto,
-      duracion: record.duracion || (record.producto === "Insignia Life Universal PPR" ? "EA65" : "15"),
-      valorUdi: record.valorUdi || 8.25,
-      inflacionUdi: record.inflacionUdi || 5.0,
-      isr: record.isr || 35,
+      cliente: targetRecord.cliente,
+      agente: targetRecord.agente,
+      telefono: targetRecord.telefono,
+      producto: targetRecord.producto,
+      duracion: targetRecord.duracion || (targetRecord.producto === "Insignia Life Universal PPR" ? "EA65" : "15"),
+      valorUdi: targetRecord.valorUdi || 8.25,
+      inflacionUdi: targetRecord.inflacionUdi || 5.0,
+      isr: targetRecord.isr || 35,
       coberturas: {
         itp: Boolean(parsedCov.itp),
         epp: Boolean(parsedCov.epp),
@@ -805,26 +1051,26 @@ export default function CotizadorPage({
         mapo: Boolean(parsedCov.mapo)
       },
       edadCliente: 35,
-      formaDePagoCotizada: parsedCov.formaDePagoCotizada || (isUniversalProduct(record.producto) ? "Anual" : "Meses sin intereses")
+      formaDePagoCotizada: parsedCov.formaDePagoCotizada || (isUniversalProduct(targetRecord.producto) ? "Anual" : "Meses sin intereses")
     })
     
-    if (record.projectionData) {
-      const parsedData = JSON.parse(record.projectionData)
+    if (targetRecord.projectionData) {
+      const parsedData = JSON.parse(targetRecord.projectionData)
       setCalculatedData(parsedData)
-      setCurrentQuoteId(record.id)
+      setCurrentQuoteId(targetRecord.id)
       
-      const ahorroAt65Pesos = record.ahorro
+      const ahorroAt65Pesos = targetRecord.ahorro
       const ahorroAt65Udis = parsedData[parsedData.length - 1]?.ahorroUdis || 0
-      const rendimientoAt65 = record.rendimiento
-      const accumulatedPremiumPesos = record.totalPrima
-      const annualPremium = record.primaAnual
+      const rendimientoAt65 = targetRecord.rendimiento
+      const accumulatedPremiumPesos = targetRecord.totalPrima
+      const annualPremium = targetRecord.primaAnual
       
       setSummaryMetrics({
         totalPrimasPesos: accumulatedPremiumPesos,
         totalAhorroPesos: ahorroAt65Pesos,
         totalAhorroUdis: ahorroAt65Udis,
-        beneficioFiscalAnual: isPprProduct(record.producto) ? annualPremium * ((record.isr||35) / 100) : 0,
-        beneficioFiscalTotal: isPprProduct(record.producto) ? accumulatedPremiumPesos * ((record.isr||35) / 100) : 0,
+        beneficioFiscalAnual: isPprProduct(targetRecord.producto) ? annualPremium * ((targetRecord.isr||35) / 100) : 0,
+        beneficioFiscalTotal: isPprProduct(targetRecord.producto) ? accumulatedPremiumPesos * ((targetRecord.isr||35) / 100) : 0,
         rendimientoFinal65: rendimientoAt65
       })
       
@@ -889,124 +1135,415 @@ export default function CotizadorPage({
       )}
 
       {viewMode === 'HISTORY' && (
-        <div className="animate-in fade-in slide-in-from-bottom-4 duration-500 space-y-6">
-          <div className="flex items-center justify-between">
+        <div className="animate-in fade-in slide-in-from-bottom-4 duration-500 space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
               <h2 className="text-3xl font-black text-slate-800 dark:text-slate-100">Historial de Cotizaciones</h2>
-              <p className="text-muted-foreground">Revisa tus proyecciones generadas recientemente.</p>
+              <p className="text-muted-foreground">Busca y filtra propuestas por cliente, producto, rango de primas o fechas.</p>
             </div>
-            <div className="flex items-center gap-3">
-              <select
-                value={selectedMonth}
-                onChange={(e) => setSelectedMonth(e.target.value)}
-                className="rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50/50 dark:bg-zinc-900/50 px-3 py-1.5 text-xs font-bold text-slate-700 dark:text-zinc-300 focus:outline-none focus:ring-2 focus:ring-teal-500/20 cursor-pointer"
-              >
-                {availableMonths.map((m) => (
-                  <option key={m.value} value={m.value}>{m.label}</option>
-                ))}
-              </select>
-              <Button variant="outline" onClick={() => setViewMode('MENU')} className="gap-2">
-                <ArrowLeft className="w-4 h-4" /> Regresar
-              </Button>
-            </div>
+            <Button variant="outline" onClick={() => setViewMode('MENU')} className="gap-2 w-fit">
+              <ArrowLeft className="w-4 h-4" /> Regresar
+            </Button>
           </div>
+
+          {/* Barra de búsqueda y filtros combinables */}
+          <Card className="shadow-sm border border-slate-200 dark:border-zinc-800 p-4 space-y-3">
+            <div className="flex flex-col lg:flex-row gap-2.5">
+              <div className="relative flex-1 min-w-[220px]">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <Input
+                  value={historySearch}
+                  onChange={(e) => setHistorySearch(e.target.value)}
+                  placeholder="Buscar por cliente, teléfono, producto o agente..."
+                  className="pl-9 pr-8 h-9 text-sm bg-white dark:bg-zinc-900"
+                />
+                {historySearch && (
+                  <button
+                    type="button"
+                    onClick={() => setHistorySearch("")}
+                    aria-label="Limpiar búsqueda"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={selectedProduct}
+                  onChange={(e) => setSelectedProduct(e.target.value)}
+                  className="h-9 rounded-lg border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-3 text-xs font-semibold text-slate-700 dark:text-zinc-200 focus:outline-none focus:ring-2 focus:ring-teal-500/20"
+                >
+                  <option value="ALL">Todos los productos</option>
+                  {historyProductOptions.map((prod) => (
+                    <option key={prod} value={prod}>
+                      {prod}
+                    </option>
+                  ))}
+                </select>
+
+                <Button
+                  type="button"
+                  variant={dateFrom || dateTo ? "default" : "outline"}
+                  size="sm"
+                  onClick={openDateModal}
+                  className={`h-9 text-xs font-semibold gap-1.5 ${
+                    dateFrom || dateTo
+                      ? "bg-teal-600 hover:bg-teal-700 text-white"
+                      : "border-slate-200 dark:border-zinc-800"
+                  }`}
+                >
+                  <Calendar className="w-3.5 h-3.5" />
+                  {dateFilterButtonLabel}
+                </Button>
+
+                {showAgentColumn && (
+                  <select
+                    value={selectedAgent}
+                    onChange={(e) => setSelectedAgent(e.target.value)}
+                    className="h-9 rounded-lg border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-3 text-xs font-semibold text-slate-700 dark:text-zinc-200 max-w-[200px] focus:outline-none focus:ring-2 focus:ring-teal-500/20"
+                  >
+                    <option value="ALL">Todos los agentes</option>
+                    {historyAgentOptions.map((ag) => (
+                      <option key={ag} value={ag}>
+                        {ag}
+                      </option>
+                    ))}
+                  </select>
+                )}
+
+                <div className="flex items-center gap-1 rounded-lg border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-2.5 h-9">
+                  <ArrowUpDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  <select
+                    value={historySort}
+                    onChange={(e) => setHistorySort(e.target.value as any)}
+                    className="bg-transparent text-xs font-semibold text-slate-700 dark:text-zinc-200 focus:outline-none cursor-pointer"
+                  >
+                    <option value="DATE_DESC">Más recientes</option>
+                    <option value="PRIMA_DESC">Mayor Prima Anual</option>
+                    <option value="PRIMA_ASC">Menor Prima Anual</option>
+                    <option value="AHORRO_DESC">Mayor Ahorro 65</option>
+                    <option value="CLIENT_ASC">Cliente (A–Z)</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            {/* Rango de Prima Anual + Contador + Limpiar */}
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-2.5 pt-2 border-t border-slate-100 dark:border-zinc-800/80">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] font-bold text-slate-500 uppercase mr-1">
+                  Prima Anual:
+                </span>
+                {[
+                  { label: "Todas", min: "", max: "" },
+                  { label: "< $30k", min: "", max: "30000" },
+                  { label: "$30k–$60k", min: "30000", max: "60000" },
+                  { label: "$60k–$120k", min: "60000", max: "120000" },
+                  { label: "> $120k", min: "120000", max: "" },
+                ].map((preset) => {
+                  const isActive =
+                    minPrima.trim() === preset.min && maxPrima.trim() === preset.max
+                  return (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() => {
+                        setMinPrima(preset.min)
+                        setMaxPrima(preset.max)
+                      }}
+                      className={`px-2.5 py-1 rounded-md text-[11px] font-semibold border transition-colors ${
+                        isActive
+                          ? "bg-indigo-600 text-white border-indigo-600"
+                          : "bg-slate-50 dark:bg-zinc-900 text-slate-600 dark:text-zinc-300 border-slate-200 dark:border-zinc-800 hover:bg-slate-100 dark:hover:bg-zinc-800"
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  )
+                })}
+                <div className="flex items-center gap-1.5 ml-0 sm:ml-2">
+                  <Input
+                    type="number"
+                    min="0"
+                    step="1000"
+                    value={minPrima}
+                    onChange={(e) => setMinPrima(e.target.value)}
+                    placeholder="Mín ($)"
+                    className="h-7 w-24 text-xs bg-white dark:bg-zinc-900"
+                  />
+                  <span className="text-xs text-slate-400">–</span>
+                  <Input
+                    type="number"
+                    min="0"
+                    step="1000"
+                    value={maxPrima}
+                    onChange={(e) => setMaxPrima(e.target.value)}
+                    placeholder="Máx ($)"
+                    className="h-7 w-24 text-xs bg-white dark:bg-zinc-900"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center gap-3 text-xs text-slate-500">
+                <span>
+                  Mostrando <strong className="text-slate-800 dark:text-slate-200">{filteredHistory.length}</strong> de{" "}
+                  <strong className="text-slate-800 dark:text-slate-200">{historyList.length}</strong> cotizaciones
+                </span>
+                {hasActiveHistoryFilters && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={clearAllHistoryFilters}
+                    className="h-7 px-2 text-xs text-rose-600 hover:text-rose-700 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                  >
+                    <X className="w-3.5 h-3.5 mr-1" />
+                    Limpiar filtros
+                  </Button>
+                )}
+              </div>
+            </div>
+          </Card>
 
           <Card className="shadow-lg border-0 ring-1 ring-slate-200 dark:ring-zinc-800 p-4">
             {loadingHistory ? (
               <div className="text-center py-12 text-slate-500 font-medium flex flex-col items-center justify-center gap-2">
                 <RefreshCw className="h-6 w-6 animate-spin text-teal-600" />
-                Cargando historial...
+                Cargando historial completo...
               </div>
             ) : historyList.length === 0 ? (
               <div className="text-center py-12 text-slate-500">No tienes cotizaciones guardadas aún.</div>
+            ) : filteredHistory.length === 0 ? (
+              <div className="text-center py-12 text-slate-500 flex flex-col items-center gap-3">
+                <Search className="w-8 h-8 text-slate-300" />
+                <p>No se encontraron cotizaciones con los filtros aplicados.</p>
+                {hasActiveHistoryFilters && (
+                  <Button variant="outline" size="sm" onClick={clearAllHistoryFilters}>
+                    Limpiar filtros
+                  </Button>
+                )}
+              </div>
             ) : (
               (() => {
-                const filteredHistory = historyList.filter(cot => {
-                  if (selectedMonth === 'all') return true;
-                  const cotDate = new Date(cot.createdAt);
-                  const cotYearMonth = `${cotDate.getFullYear()}-${String(cotDate.getMonth() + 1).padStart(2, '0')}`;
-                  return cotYearMonth === selectedMonth;
-                });
+                const renderQuotesTable = (rows: any[]) => (
+                  <Table>
+                    <TableHeader className="bg-slate-50 dark:bg-zinc-800/50">
+                      <TableRow>
+                        <TableHead>Fecha</TableHead>
+                        <TableHead>Cliente</TableHead>
+                        {showAgentColumn && <TableHead>Agente</TableHead>}
+                        <TableHead>Producto</TableHead>
+                        <TableHead className="text-right">Prima Anual</TableHead>
+                        <TableHead className="text-right">Ahorro 65 (Pesos)</TableHead>
+                        <TableHead className="text-center">Acción</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {rows.map((cot: any, idx: number) => (
+                        <TableRow key={cot.id || idx} className="hover:bg-slate-50 dark:hover:bg-zinc-800/50 transition-colors">
+                          <TableCell className="font-medium whitespace-nowrap">
+                            {new Date(cot.createdAt).toLocaleDateString('es-MX', { timeZone: 'America/Mexico_City' })}
+                          </TableCell>
+                          <TableCell>
+                            <div className="font-medium">{cot.cliente}</div>
+                            {cot.telefono && (
+                              <div className="text-[11px] text-slate-400">{cot.telefono}</div>
+                            )}
+                          </TableCell>
+                          {showAgentColumn && (
+                            <TableCell className="text-xs text-slate-600 dark:text-zinc-400">
+                              <span className="inline-flex items-center gap-1">
+                                <User className="w-3 h-3 text-indigo-500" />
+                                {cot.agente || "-"}
+                              </span>
+                            </TableCell>
+                          )}
+                          <TableCell>
+                            <span className="bg-teal-100 dark:bg-teal-900/30 text-teal-800 dark:text-teal-300 px-2 py-1 rounded text-xs font-bold border border-teal-200 dark:border-teal-800 whitespace-nowrap">
+                              {cot.producto}
+                            </span>
+                          </TableCell>
+                          <TableCell className="text-right font-semibold whitespace-nowrap">
+                            ${(cot.primaAnual || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                          </TableCell>
+                          <TableCell className="text-right text-indigo-600 dark:text-indigo-400 font-bold whitespace-nowrap">
+                            ${(cot.ahorro || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                          </TableCell>
+                          <TableCell className="text-center">
+                            <Button
+                              variant="default"
+                              size="sm"
+                              disabled={loadingQuoteId === cot.id}
+                              onClick={() => loadHistoryRecord(cot)}
+                              className="bg-indigo-600 hover:bg-indigo-700 font-bold"
+                            >
+                              {loadingQuoteId === cot.id ? (
+                                <>
+                                  <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" />
+                                  Cargando...
+                                </>
+                              ) : (
+                                "Ver Reporte"
+                              )}
+                            </Button>
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                )
 
-                if (filteredHistory.length === 0) {
-                  return <div className="text-center py-12 text-slate-500">No tienes cotizaciones guardadas para este mes.</div>;
+                if (historySort !== "DATE_DESC") {
+                  return <div className="overflow-x-auto w-full">{renderQuotesTable(filteredHistory)}</div>
                 }
 
-                // Group by YYYY-MM
+                // Group by YYYY-MM (CDMX)
                 const grouped = filteredHistory.reduce((acc, cot) => {
-                  const d = new Date(cot.createdAt);
-                  const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-                  if (!acc[key]) acc[key] = [];
-                  acc[key].push(cot);
-                  return acc;
-                }, {} as Record<string, typeof historyList>);
+                  const ymd = toCdmxYmd(cot.createdAt)
+                  const key = ymd ? ymd.slice(0, 7) : "sin-fecha"
+                  if (!acc[key]) acc[key] = []
+                  acc[key].push(cot)
+                  return acc
+                }, {} as Record<string, typeof historyList>)
 
-                const sortedMonths = Object.keys(grouped).sort((a, b) => b.localeCompare(a));
+                const sortedMonths = Object.keys(grouped).sort((a, b) => b.localeCompare(a))
 
                 return (
-                  <Accordion type="multiple" defaultValue={sortedMonths} className="w-full space-y-4">
+                  <Accordion key={sortedMonths.join("|")} type="multiple" defaultValue={sortedMonths} className="w-full space-y-4">
                     {sortedMonths.map(monthKey => {
-                       const [year, month] = monthKey.split("-");
-                       const monthName = new Date(parseInt(year), parseInt(month) - 1, 1)
-                         .toLocaleDateString("es-MX", { month: "long", year: "numeric" })
-                         .replace(/^\w/, c => c.toUpperCase());
-                       
-                       return (
-                         <AccordionItem key={monthKey} value={monthKey} className="border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 rounded-xl px-4 shadow-sm overflow-hidden">
-                           <AccordionTrigger className="hover:no-underline font-bold text-slate-800 dark:text-slate-200 py-4">
-                             <div className="flex items-center gap-2">
-                               {monthName} 
-                               <span className="bg-slate-100 dark:bg-zinc-800 text-slate-500 text-xs py-0.5 px-2.5 rounded-full border border-slate-200 dark:border-zinc-700">
-                                 {grouped[monthKey].length} cotizaciones
-                               </span>
-                             </div>
-                           </AccordionTrigger>
-                           <AccordionContent>
-                             <div className="overflow-x-auto w-full pt-2 pb-4">
-                               <Table>
-                                 <TableHeader className="bg-slate-50 dark:bg-zinc-800/50">
-                                   <TableRow>
-                                     <TableHead>Fecha</TableHead>
-                                     <TableHead>Cliente</TableHead>
-                                     <TableHead>Producto</TableHead>
-                                     <TableHead className="text-right">Prima Anual</TableHead>
-                                     <TableHead className="text-right">Ahorro 65 (Pesos)</TableHead>
-                                     <TableHead className="text-center">Acción</TableHead>
-                                   </TableRow>
-                                 </TableHeader>
-                                 <TableBody>
-                                   {grouped[monthKey].map((cot: any, idx: number) => (
-                                     <TableRow key={idx} className="hover:bg-slate-50 dark:hover:bg-zinc-800/50 transition-colors">
-                                       <TableCell className="font-medium">{new Date(cot.createdAt).toLocaleDateString('es-MX')}</TableCell>
-                                       <TableCell>{cot.cliente}</TableCell>
-                                       <TableCell>
-                                         <span className="bg-teal-100 dark:bg-teal-900/30 text-teal-800 dark:text-teal-300 px-2 py-1 rounded text-xs font-bold border border-teal-200 dark:border-teal-800">{cot.producto}</span>
-                                       </TableCell>
-                                       <TableCell className="text-right font-semibold">
-                                         ${(cot.primaAnual || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                                       </TableCell>
-                                       <TableCell className="text-right text-indigo-600 dark:text-indigo-400 font-bold">
-                                         ${(cot.ahorro || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                                       </TableCell>
-                                       <TableCell className="text-center">
-                                         <Button variant="default" size="sm" onClick={() => loadHistoryRecord(cot)} className="bg-indigo-600 hover:bg-indigo-700 font-bold">
-                                           Ver Reporte
-                                         </Button>
-                                       </TableCell>
-                                     </TableRow>
-                                   ))}
-                                 </TableBody>
-                               </Table>
-                             </div>
-                           </AccordionContent>
-                         </AccordionItem>
-                       );
+                      const [year, month] = monthKey.split("-")
+                      const monthName =
+                        year && month && !isNaN(parseInt(year)) && !isNaN(parseInt(month))
+                          ? new Date(parseInt(year), parseInt(month) - 1, 1)
+                              .toLocaleDateString("es-MX", { month: "long", year: "numeric" })
+                              .replace(/^\w/, c => c.toUpperCase())
+                          : "Sin fecha"
+
+                      return (
+                        <AccordionItem key={monthKey} value={monthKey} className="border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 rounded-xl px-4 shadow-sm overflow-hidden">
+                          <AccordionTrigger className="hover:no-underline font-bold text-slate-800 dark:text-slate-200 py-4">
+                            <div className="flex items-center gap-2">
+                              {monthName}
+                              <span className="bg-slate-100 dark:bg-zinc-800 text-slate-500 text-xs py-0.5 px-2.5 rounded-full border border-slate-200 dark:border-zinc-700">
+                                {grouped[monthKey].length} {grouped[monthKey].length === 1 ? "cotización" : "cotizaciones"}
+                              </span>
+                            </div>
+                          </AccordionTrigger>
+                          <AccordionContent>
+                            <div className="overflow-x-auto w-full pt-2 pb-4">
+                              {renderQuotesTable(grouped[monthKey])}
+                            </div>
+                          </AccordionContent>
+                        </AccordionItem>
+                      )
                     })}
                   </Accordion>
-                );
+                )
               })()
             )}
           </Card>
+
+          {/* Modal para elegir rango de fechas */}
+          <Dialog open={dateModalOpen} onOpenChange={setDateModalOpen}>
+            <DialogContent className="max-w-md">
+              <DialogHeader>
+                <DialogTitle className="flex items-center gap-2">
+                  <Calendar className="w-4 h-4 text-teal-600" />
+                  Filtrar Propuestas por Fecha
+                </DialogTitle>
+                <DialogDescription>
+                  Elige un atajo rápido o selecciona una fecha exacta de inicio y fin.
+                </DialogDescription>
+              </DialogHeader>
+
+              <div className="space-y-4 py-1">
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    { id: "ALL" as const, label: "Todo el Histórico" },
+                    { id: "TODAY" as const, label: "Hoy" },
+                    { id: "7D" as const, label: "Últimos 7 días" },
+                    { id: "30D" as const, label: "Últimos 30 días" },
+                    { id: "THIS_MONTH" as const, label: "Este mes" },
+                    { id: "PREV_MONTH" as const, label: "Mes anterior" },
+                    { id: "THIS_YEAR" as const, label: "Este año" },
+                  ].map((p) => (
+                    <Button
+                      key={p.id}
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => applyDatePreset(p.id)}
+                      className="h-7 text-xs font-semibold"
+                    >
+                      {p.label}
+                    </Button>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <label className="text-xs font-bold text-slate-600 dark:text-zinc-300">
+                      Desde
+                    </label>
+                    <Input
+                      type="date"
+                      value={draftDateFrom}
+                      onChange={(e) => setDraftDateFrom(e.target.value)}
+                      className="h-9 text-xs"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-xs font-bold text-slate-600 dark:text-zinc-300">
+                      Hasta
+                    </label>
+                    <Input
+                      type="date"
+                      value={draftDateTo}
+                      onChange={(e) => setDraftDateTo(e.target.value)}
+                      className="h-9 text-xs"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <DialogFooter className="flex flex-wrap gap-2 sm:justify-between">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    setDraftDateFrom("")
+                    setDraftDateTo("")
+                    setDateFrom("")
+                    setDateTo("")
+                    setDateModalOpen(false)
+                  }}
+                >
+                  Limpiar fechas
+                </Button>
+                <div className="flex gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setDateModalOpen(false)}
+                  >
+                    Cancelar
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={applyDraftDateRange}
+                    className="bg-teal-600 hover:bg-teal-700 text-white font-bold"
+                  >
+                    Aplicar Rango
+                  </Button>
+                </div>
+              </DialogFooter>
+            </DialogContent>
+          </Dialog>
         </div>
       )}
 
