@@ -168,27 +168,36 @@ async function createCaratulaPdfForOcr(file: File): Promise<File | null> {
     const totalPages = srcDoc.getPageCount();
     if (totalPages === 0) return null;
 
-    const pagesToCopy = Math.min(3, totalPages);
-    const outDoc = await PDFDocument.create();
-    const copied = await outDoc.copyPages(
-      srcDoc,
-      Array.from({ length: pagesToCopy }, (_, idx) => idx)
-    );
-    copied.forEach((p) => outDoc.addPage(p));
+    const caps = Array.from(
+      new Set(
+        [5, 3, 2, 1]
+          .map((c) => Math.min(c, totalPages))
+          .filter((c) => c > 0)
+      )
+    ).sort((a, b) => b - a);
 
-    const optimizedBytes = await outDoc.save({
-      useObjectStreams: true,
-      addDefaultPage: false,
-    });
+    for (const cap of caps) {
+      const outDoc = await PDFDocument.create();
+      const copied = await outDoc.copyPages(
+        srcDoc,
+        Array.from({ length: cap }, (_, idx) => idx)
+      );
+      copied.forEach((p) => outDoc.addPage(p));
 
-    if (
-      optimizedBytes.byteLength > 0 &&
-      optimizedBytes.byteLength <= SAFE_SERVERLESS_LIMIT_BYTES
-    ) {
-      return new File([new Uint8Array(optimizedBytes)], file.name, {
-        type: "application/pdf",
-        lastModified: file.lastModified,
+      const optimizedBytes = await outDoc.save({
+        useObjectStreams: true,
+        addDefaultPage: false,
       });
+
+      if (
+        optimizedBytes.byteLength > 0 &&
+        optimizedBytes.byteLength <= SAFE_SERVERLESS_LIMIT_BYTES
+      ) {
+        return new File([new Uint8Array(optimizedBytes)], file.name, {
+          type: "application/pdf",
+          lastModified: file.lastModified,
+        });
+      }
     }
   } catch (err) {
     console.warn("Caratula pdf-lib extraction fallback failed:", err);

@@ -46,11 +46,11 @@ REGLAS DE EXTRACCIÓN PARA MÉXICO:
 5. "tipoVigencia":
    - "LARGO_PLAZO" si es Vida Individual o Ahorro/Retiro (plazo > 1 año, ej. 10, 15, 20 años o vitalicio).
    - "ANUAL_RENOVABLE" si es GMM, Autos, Daños o Vida Grupo de vigencia anual.
-6. "contractor": Nombre completo del contratante (en formato Nombre Apellidos, capitalizado limpiamente).
+6. "contractor": Nombre completo del contratante (busca "Contratante", "Nombre del Contratante", "Asegurado", "Asegurado Titular", "Titular", "Razón Social" o "Cliente"; capitalizado limpiamente como Nombre Apellidos o Razón Social). Si solo aparece el nombre del asegurado titular en la carátula, úsalo también como "contractor"; NUNCA dejes "contractor" vacío si aparece el nombre de una persona o empresa titular.
 7. "contractorRfc": RFC del contratante si aparece en la carátula, o "" si no aparece.
 8. "contractorEmail": Correo electrónico si aparece, o "".
 9. "contractorPhone": Teléfono celular/fijo si aparece, o "".
-10. "insured": Nombre completo del asegurado titular (si es el mismo contratante, repite el nombre).
+10. "insured": Nombre completo del asegurado titular (si es el mismo contratante o no se distingue, repite el nombre en ambos campos).
 11. "insuredBirthDate": Fecha de nacimiento del asegurado titular en formato estricto "YYYY-MM-DD" (o "" si no aparece, o dedúcela de los dígitos del RFC si tiene formato AAMMDD válido).
 12. "effectiveDate": Fecha de inicio de vigencia o fecha de emisión en formato estricto "YYYY-MM-DD".
 13. "renewalDate":
@@ -58,7 +58,7 @@ REGLAS DE EXTRACCIÓN PARA MÉXICO:
     - Si es largo plazo, calcula su próximo aniversario anual o fecha de fin de vigencia que marque la carátula ("YYYY-MM-DD").
 14. "paymentMethod": Uno de: "Anual", "Semestral", "Trimestral", "Mensual", "Pago Único".
 15. "currency": Uno de: "MXN", "UDI", "USD".
-16. "annualPremium": Prima anual total expresada en Pesos Mexicanos (MXN).
+16. "annualPremium": Número decimal puro (sin signo "$" ni comas, ej. 35990.64) con la prima anual total expresada en Pesos Mexicanos (MXN).
     - Si la carátula muestra Prima Neta y Prima Total Anual, usa la Prima Total Anual (o anualiza el recibo multiplicando por 12 si solo muestra el recibo mensual, 4 si es trimestral, 2 si es semestral).
     - Si la póliza está en UDI y no trae impreso el monto en MXN, multiplica las UDIs anuales por 8.45 para estimar MXN.
     - Si está en USD y no trae impreso el monto en MXN, multiplica los USD anuales por 19.50 para estimar MXN.
@@ -355,10 +355,27 @@ export function extractPolicyFromPdfBufferLocal(
   };
 }
 
-async function extractFirstPagesPdfBuffer(
+const MAX_GEMINI_INLINE_PDF_BYTES = 8 * 1024 * 1024;
+
+function parseNumericAmount(val: unknown): number {
+  if (typeof val === "number") return Number.isFinite(val) ? val : 0;
+  if (typeof val === "string") {
+    const cleaned = val.replace(/[^0-9.\-]/g, "");
+    const n = Number(cleaned);
+    return Number.isFinite(n) ? n : 0;
+  }
+  return 0;
+}
+
+async function buildCompactVisualPdfBase64(
   pdfBuffer: Buffer,
-  maxPages: number = 3
-): Promise<Buffer | null> {
+  preferredMaxPages: number = 5
+): Promise<{
+  base64: string;
+  bytes: number;
+  pagesUsed: number;
+  totalPages: number;
+} | null> {
   try {
     const { PDFDocument } = await import("pdf-lib");
     const srcDoc = await PDFDocument.load(pdfBuffer, {
@@ -368,20 +385,57 @@ async function extractFirstPagesPdfBuffer(
     const totalPages = srcDoc.getPageCount();
     if (totalPages === 0) return null;
 
-    const outDoc = await PDFDocument.create();
-    const pagesToCopy = Math.min(maxPages, totalPages);
-    const copied = await outDoc.copyPages(
-      srcDoc,
-      Array.from({ length: pagesToCopy }, (_, idx) => idx)
-    );
-    copied.forEach((p) => outDoc.addPage(p));
-    const saved = await outDoc.save({
-      useObjectStreams: true,
-      addDefaultPage: false,
-    });
-    return saved.byteLength > 0 ? Buffer.from(saved) : null;
+    if (
+      totalPages <= preferredMaxPages &&
+      pdfBuffer.length <= MAX_GEMINI_INLINE_PDF_BYTES
+    ) {
+      return {
+        base64: pdfBuffer.toString("base64"),
+        bytes: pdfBuffer.length,
+        pagesUsed: totalPages,
+        totalPages,
+      };
+    }
+
+    const caps = Array.from(
+      new Set(
+        [preferredMaxPages, 3, 2, 1]
+          .map((c) => Math.min(c, totalPages))
+          .filter((c) => c > 0)
+      )
+    ).sort((a, b) => b - a);
+
+    for (const cap of caps) {
+      const outDoc = await PDFDocument.create();
+      const copied = await outDoc.copyPages(
+        srcDoc,
+        Array.from({ length: cap }, (_, idx) => idx)
+      );
+      copied.forEach((p) => outDoc.addPage(p));
+      const saved = await outDoc.save({
+        useObjectStreams: true,
+        addDefaultPage: false,
+      });
+      if (saved.byteLength > 0 && saved.byteLength <= MAX_GEMINI_INLINE_PDF_BYTES) {
+        return {
+          base64: Buffer.from(saved).toString("base64"),
+          bytes: saved.byteLength,
+          pagesUsed: cap,
+          totalPages,
+        };
+      }
+    }
+    return null;
   } catch (err) {
-    console.warn("pdfExtractorAi: pdf-lib page extraction failed:", err);
+    console.warn("pdfExtractorAi: visual pdf slicing failed:", err);
+    if (pdfBuffer.length <= MAX_GEMINI_INLINE_PDF_BYTES) {
+      return {
+        base64: pdfBuffer.toString("base64"),
+        bytes: pdfBuffer.length,
+        pagesUsed: 0,
+        totalPages: 0,
+      };
+    }
     return null;
   }
 }
@@ -477,8 +531,6 @@ export async function extractPolicyWithGeminiFromPdfBase64(
   fileName: string = "poliza.pdf"
 ): Promise<ExtractedPolicyData> {
   const pdfBuffer = Buffer.from(base64Pdf, "base64");
-  const isLargePdf = pdfBuffer.length > 8 * 1024 * 1024;
-  const extractedRawText = isLargePdf ? extractRawTextFromPdfBuffer(pdfBuffer) : "";
 
   const apiKey = (
     process.env.GEMINI_API_KEY ||
@@ -497,35 +549,35 @@ export async function extractPolicyWithGeminiFromPdfBase64(
       "gemini-2.5-flash",
     ];
 
+    // Visual-first: las carátulas de aseguradoras mexicanas suelen usar fuentes CID/Identity-H
+    // ilegibles para extractores de texto plano, por lo que enviamos siempre el PDF visual paginado.
+    const primaryVisual = await buildCompactVisualPdfBase64(pdfBuffer, 5);
+    let currentVisual = primaryVisual;
     let parts: Array<Record<string, any>>;
-    if (isLargePdf && extractedRawText.length > 100) {
-      parts = [
-        {
-          text: `${EXTRACTION_PROMPT}\n\nARCHIVO: ${fileName}\nTEXTO EXTRAÍDO DE LA CARÁTULA DEL PDF:\n${extractedRawText.slice(0, 35000)}`,
-        },
-      ];
-    } else {
-      let pdfBase64ForGemini = base64Pdf;
-      if (isLargePdf) {
-        const compactBuf = await extractFirstPagesPdfBuffer(pdfBuffer, 3);
-        if (compactBuf && compactBuf.length <= 8 * 1024 * 1024) {
-          pdfBase64ForGemini = compactBuf.toString("base64");
-        }
-      }
+
+    if (primaryVisual) {
       parts = [
         { text: EXTRACTION_PROMPT },
         {
           inline_data: {
             mime_type: "application/pdf",
-            data: pdfBase64ForGemini,
+            data: primaryVisual.base64,
           },
+        },
+      ];
+    } else {
+      const fallbackRawText = extractRawTextFromPdfBuffer(pdfBuffer);
+      parts = [
+        {
+          text: `${EXTRACTION_PROMPT}\n\nARCHIVO: ${fileName}\nTEXTO EXTRAÍDO DE LA CARÁTULA DEL PDF:\n${fallbackRawText.slice(0, 35000)}`,
         },
       ];
     }
 
     const totalBudgetDeadline = Date.now() + 40_000;
 
-    for (const modelName of candidateModels) {
+    for (let modelIdx = 0; modelIdx < candidateModels.length; modelIdx++) {
+      const modelName = candidateModels[modelIdx];
       const remainingBudget = totalBudgetDeadline - Date.now();
       if (remainingBudget <= 1500) {
         console.warn("pdfExtractorAi: total AI budget exhausted, falling back to local parser.");
@@ -611,6 +663,12 @@ export async function extractPolicyWithGeminiFromPdfBase64(
           ? "PROTECCION"
           : null;
 
+        const rawContractor = String(
+          parsed.contractor || parsed.contratante || parsed.clientName || ""
+        ).trim();
+        const rawInsured = String(parsed.insured || parsed.asegurado || "").trim();
+        const parsedOriginalPremium = parseNumericAmount(parsed.originalPremium);
+
         const candidate: ExtractedPolicyData = {
           policyNumber: String(parsed.policyNumber || "").trim(),
           insuranceCompany: String(parsed.insuranceCompany || "").trim(),
@@ -622,13 +680,13 @@ export async function extractPolicyWithGeminiFromPdfBase64(
             parsed.tipoVigencia === "ANUAL_RENOVABLE"
               ? "ANUAL_RENOVABLE"
               : "LARGO_PLAZO",
-          contractor: String(parsed.contractor || "").trim(),
+          contractor: rawContractor || rawInsured,
           contractorRfc: String(parsed.contractorRfc || "")
             .trim()
             .toUpperCase(),
           contractorEmail: String(parsed.contractorEmail || "").trim(),
           contractorPhone: String(parsed.contractorPhone || "").trim(),
-          insured: String(parsed.insured || parsed.contractor || "").trim(),
+          insured: rawInsured || rawContractor,
           insuredBirthDate: String(parsed.insuredBirthDate || "").trim(),
           effectiveDate: String(parsed.effectiveDate || "").trim(),
           renewalDate: String(parsed.renewalDate || "").trim(),
@@ -644,16 +702,16 @@ export async function extractPolicyWithGeminiFromPdfBase64(
           currency: (["MXN", "UDI", "USD"].includes(parsed.currency)
             ? parsed.currency
             : "MXN") as ExtractedPolicyData["currency"],
-          annualPremium: Number(parsed.annualPremium) || 0,
-          originalPremium:
-            parsed.originalPremium != null &&
-            Number(parsed.originalPremium) > 0
-              ? Number(parsed.originalPremium)
-              : null,
+          annualPremium: parseNumericAmount(parsed.annualPremium),
+          originalPremium: parsedOriginalPremium > 0 ? parsedOriginalPremium : null,
           observations: String(
             parsed.observations || `Extraído con IA de ${fileName}`
           ).trim(),
         };
+
+        console.info(
+          `pdfExtractorAi (${modelName}) OK | mode=${currentVisual ? `visual(${currentVisual.pagesUsed}/${currentVisual.totalPages}p,${Math.round(currentVisual.bytes / 1024)}KB)` : "raw-text"} | fields: pol=${Boolean(candidate.policyNumber)}, contractor=${Boolean(candidate.contractor)}, prem=${candidate.annualPremium > 0}`
+        );
 
         bestExtraction = bestExtraction
           ? mergeExtractedPolicyData(candidate, bestExtraction)
@@ -663,16 +721,33 @@ export async function extractPolicyWithGeminiFromPdfBase64(
           return bestExtraction;
         }
 
-        if (modelName === "gemini-3.5-flash-lite") {
-          if (totalBudgetDeadline - Date.now() > 5000) {
-            console.info(
-              "pdfExtractorAi: incomplete lite extraction, escalating to gemini-3.8-flash"
-            );
-            continue;
+        const hasMoreModels = modelIdx < candidateModels.length - 1;
+        if (hasMoreModels && totalBudgetDeadline - Date.now() > 5000) {
+          if (
+            currentVisual &&
+            currentVisual.totalPages > currentVisual.pagesUsed &&
+            currentVisual.pagesUsed < 8
+          ) {
+            const expandedVisual = await buildCompactVisualPdfBase64(pdfBuffer, 8);
+            if (expandedVisual && expandedVisual.pagesUsed > currentVisual.pagesUsed) {
+              currentVisual = expandedVisual;
+              parts = [
+                { text: EXTRACTION_PROMPT },
+                {
+                  inline_data: {
+                    mime_type: "application/pdf",
+                    data: expandedVisual.base64,
+                  },
+                },
+              ];
+            }
           }
-        } else {
-          break;
+          console.info(
+            `pdfExtractorAi: incomplete extraction on ${modelName}, escalating to ${candidateModels[modelIdx + 1]}`
+          );
+          continue;
         }
+        break;
       } catch (err: any) {
         console.warn(
           `pdfExtractorAi (${modelName}) error:`,
