@@ -92,6 +92,48 @@ export async function uploadGlobalDocument(packId: string, formData: FormData, c
     }
 }
 
+export async function saveGlobalDocumentRecord(
+    packId: string,
+    name: string,
+    fileUrl: string,
+    fileSize: number,
+    fileType: string,
+    category: string = "Otros"
+) {
+    const session = await auth();
+    const user = session?.user?.email ? await prisma.user.findUnique({ where: { email: session.user.email } }) : null;
+    if (user?.role !== 'SUPER_ADMIN') return { success: false, message: "No autorizado" };
+
+    if (!packId || !name || !fileUrl || !fileUrl.startsWith('https://')) {
+        return { success: false, message: "Datos del archivo inválidos." };
+    }
+    if (!Number.isFinite(fileSize) || fileSize <= 0) {
+        return { success: false, message: "Tamaño de archivo inválido." };
+    }
+    if (!ALLOWED_MIME_TYPES.includes(fileType)) {
+        return { success: false, message: "Formato no permitido. Solo se aceptan PDF, DOC, DOCX y TXT." };
+    }
+
+    try {
+        const doc = await prisma.packDocument.create({
+            data: {
+                packId,
+                name,
+                fileUrl,
+                fileSize,
+                fileType,
+                category
+            }
+        });
+
+        revalidatePath("/documentacion");
+        revalidatePath("/admin");
+        return { success: true, document: doc };
+    } catch (e: any) {
+        return { success: false, message: e.message };
+    }
+}
+
 export async function deleteGlobalDocument(documentId: string) {
     const session = await auth();
     const user = session?.user?.email ? await prisma.user.findUnique({ where: { email: session.user.email } }) : null;
@@ -142,12 +184,35 @@ export async function saveAgencyDocumentRecord(name: string, fileUrl: string, fi
     const session = await auth();
     const user = session?.user?.email ? await prisma.user.findUnique({ where: { email: session.user.email } }) : null;
     if (user?.role !== 'ADMIN' && user?.role !== 'SUPER_ADMIN') return { success: false, message: "No autorizado" };
-    if (!user || !((session?.user?.agencyId || user.agencyId) as string)) return { success: false, message: "Sin agencia asignada" };
+    const effectiveAgencyId = ((session?.user?.agencyId || user?.agencyId) as string);
+    if (!user || !effectiveAgencyId) return { success: false, message: "Sin agencia asignada" };
+
+    if (!name || !fileUrl || !fileUrl.startsWith('https://')) {
+        return { success: false, message: "URL o datos del archivo inválidos." };
+    }
+    if (!Number.isFinite(fileSize) || fileSize <= 0) {
+        return { success: false, message: "Tamaño de archivo inválido." };
+    }
+    if (!ALLOWED_MIME_TYPES.includes(fileType)) {
+        return { success: false, message: "Formato no permitido. Solo PDF, DOC, DOCX, TXT." };
+    }
+
+    const { usedBytes, maxBytes } = await getAgencyStorageUsage(effectiveAgencyId);
+    if (usedBytes + fileSize > maxBytes) {
+        try {
+            await del(fileUrl, {
+                token: process.env.BLOB_BIBLIOTECA_READ_WRITE_TOKEN || process.env.BLOB_READ_WRITE_TOKEN
+            });
+        } catch {
+            // best-effort cleanup
+        }
+        return { success: false, message: "Límite de almacenamiento de la agencia superado (Max: 80MB)." };
+    }
 
     try {
         const doc = await prisma.agencyDocument.create({
             data: {
-                agencyId: ((session?.user?.agencyId || user.agencyId) as string),
+                agencyId: effectiveAgencyId,
                 name,
                 fileUrl,
                 fileSize,
@@ -155,6 +220,8 @@ export async function saveAgencyDocumentRecord(name: string, fileUrl: string, fi
                 category
             }
         });
+        revalidatePath("/documentacion");
+        revalidatePath("/admin");
         return { success: true, document: doc };
     } catch (e: any) {
         return { success: false, message: e.message };

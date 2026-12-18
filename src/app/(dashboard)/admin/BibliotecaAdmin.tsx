@@ -1,18 +1,18 @@
 "use client"
 
 import { useState, useEffect, useRef } from "react"
+import { put } from "@vercel/blob/client"
 import { 
     getLibraryData, 
     createDocumentPack, 
     deleteDocumentPack, 
-    uploadGlobalDocument, 
     deleteGlobalDocument,
     toggleAgencyPack,
     toggleAgencyLibraryInsurer,
     setAllAgencyLibraryInsurers,
-    uploadAgencyDocument,
     deleteAgencyDocument,
     saveAgencyDocumentRecord,
+    saveGlobalDocumentRecord,
     updateGlobalDocumentCategory,
     updateAgencyDocumentCategory
 } from "../documentacion/actions"
@@ -25,6 +25,25 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { RefreshCw, Trash2, Upload, FileText, Plus, Folder, AlertCircle, FolderOpen, ChevronRight, Building2, BookOpen } from "lucide-react"
 
 const CATEGORIES = ["Comercial", "Marketing", "Formatos", "Condiciones generales", "Otros"]
+
+const ALLOWED_DOC_MIME_TYPES = [
+    "application/pdf",
+    "application/msword",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "text/plain",
+]
+
+function resolveAllowedMimeType(file: File): string | null {
+    if (file.type && ALLOWED_DOC_MIME_TYPES.includes(file.type)) {
+        return file.type
+    }
+    const lower = file.name.toLowerCase()
+    if (lower.endsWith(".pdf")) return "application/pdf"
+    if (lower.endsWith(".doc")) return "application/msword"
+    if (lower.endsWith(".docx")) return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    if (lower.endsWith(".txt")) return "text/plain"
+    return null
+}
 
 export default function BibliotecaAdmin() {
     const [loading, setLoading] = useState(true)
@@ -114,16 +133,55 @@ export default function BibliotecaAdmin() {
         setUploadingPackId(packId)
         
         let successCount = 0;
+        const category = packUploadCategory[packId] || "Otros"
         for (let i = 0; i < files.length; i++) {
-            const formData = new FormData()
-            formData.append("file", files[i])
-            
-            const category = packUploadCategory[packId] || "Otros"
-            const res = await uploadGlobalDocument(packId, formData, category)
-            if (res.success) {
-                successCount++;
-            } else {
-                alert(`Error al subir ${files[i].name}: ${res.message}`)
+            const file = files[i]
+            const mimeType = resolveAllowedMimeType(file)
+            if (!mimeType) {
+                alert(`Error al subir ${file.name}: Formato no permitido. Solo PDF, DOC, DOCX o TXT.`)
+                continue
+            }
+
+            try {
+                const tokenRes = await fetch("/api/upload/agency-doc", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        filename: file.name,
+                        fileSize: file.size,
+                        fileType: mimeType,
+                        scope: "pack",
+                        packId,
+                    }),
+                })
+                const tokenData = await tokenRes.json().catch(() => null)
+                if (!tokenRes.ok || !tokenData?.clientToken || !tokenData?.pathname) {
+                    throw new Error(tokenData?.error || "No se pudo autorizar la subida a la nube.")
+                }
+
+                const blob = await put(tokenData.pathname, file, {
+                    access: "public",
+                    token: tokenData.clientToken,
+                    contentType: mimeType,
+                    multipart: file.size > 4 * 1024 * 1024,
+                })
+
+                const res = await saveGlobalDocumentRecord(
+                    packId,
+                    file.name,
+                    blob.url,
+                    file.size,
+                    mimeType,
+                    category
+                )
+                if (res?.success) {
+                    successCount++;
+                } else {
+                    alert(`Error al guardar ${file.name}: ${res?.message || "Respuesta inesperada del servidor"}`)
+                }
+            } catch (error: any) {
+                console.error(error)
+                alert(`Error al subir ${file.name}: ${error?.message || "Error de conexión"}`)
             }
         }
 
@@ -138,34 +196,71 @@ export default function BibliotecaAdmin() {
 
     const handleUploadAgencyDoc = async (file: File) => {
         if (!file) return;
+        const mimeType = resolveAllowedMimeType(file)
+        if (!mimeType) {
+            alert("Formato no permitido. Solo PDF, DOC, DOCX o TXT.")
+            if (agencyFileRef.current) agencyFileRef.current.value = ""
+            return
+        }
+
+        if (data?.storage && data.storage.usedBytes + file.size > data.storage.maxBytes) {
+            const availableBytes = Math.max(0, data.storage.maxBytes - data.storage.usedBytes)
+            alert(
+                `El archivo (${formatBytes(file.size)}) excede el espacio disponible de tu agencia (${formatBytes(availableBytes)} disponibles de ${formatBytes(data.storage.maxBytes)}).`
+            )
+            if (agencyFileRef.current) agencyFileRef.current.value = ""
+            return
+        }
+
         setUploadingAgency(true)
-        setUploadProgress(0)
+        setUploadProgress(5)
         
         try {
-            const formData = new FormData();
-            formData.append("file", file);
-            
-            // Simulamos progreso de subida visualmente (Next.js server actions no soportan onUploadProgress)
-            const progressInterval = setInterval(() => {
-                setUploadProgress(prev => {
-                    if (prev >= 90) return prev;
-                    return prev + 10;
-                });
-            }, 300);
+            const tokenRes = await fetch("/api/upload/agency-doc", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    filename: file.name,
+                    fileSize: file.size,
+                    fileType: mimeType,
+                    scope: "agency",
+                }),
+            })
+            const tokenData = await tokenRes.json().catch(() => null)
+            if (!tokenRes.ok || !tokenData?.clientToken || !tokenData?.pathname) {
+                throw new Error(tokenData?.error || "No se pudo autorizar la subida a la nube.")
+            }
 
-            const res = await uploadAgencyDocument(formData, agencyUploadCategory);
-            
-            clearInterval(progressInterval);
-            setUploadProgress(100);
+            const blob = await put(tokenData.pathname, file, {
+                access: "public",
+                token: tokenData.clientToken,
+                contentType: mimeType,
+                multipart: file.size > 4 * 1024 * 1024,
+                onUploadProgress: (evt) => {
+                    const pct = Math.round(
+                        evt.percentage ?? (evt.total ? (evt.loaded / evt.total) * 100 : 0)
+                    )
+                    setUploadProgress(Math.max(5, Math.min(98, pct)))
+                },
+            })
 
-            if (res.success) {
-                loadData()
+            const res = await saveAgencyDocumentRecord(
+                file.name,
+                blob.url,
+                file.size,
+                mimeType,
+                agencyUploadCategory
+            )
+
+            if (res?.success) {
+                setUploadProgress(100)
+                await loadData(true)
             } else {
-                alert("Error al subir el archivo: " + res.message)
+                alert("Error al guardar el documento: " + (res?.message || "Respuesta inesperada del servidor"))
             }
         } catch (error: any) {
             console.error(error);
-            alert("Error al subir el archivo: " + error.message)
+            alert("Error al subir el archivo: " + (error?.message || "Error de conexión"))
         } finally {
             setUploadingAgency(false)
             setUploadProgress(0)
