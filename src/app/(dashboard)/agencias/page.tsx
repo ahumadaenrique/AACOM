@@ -3,7 +3,7 @@ import { prisma } from "@/lib/prisma";
 import { redirect } from "next/navigation";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription, CardFooter } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
-import { Building2, Users, FileText, Globe, Plus, ExternalLink, ShieldCheck, Palette, Layers, Ticket } from "lucide-react";
+import { Building2, Users, FileText, Globe, Plus, ExternalLink, ShieldCheck, Palette, Layers, Ticket, Activity } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { getAgencies, getDiscountCodes } from "./actions";
 import { AgencyFormModal } from "./AgencyFormModal";
@@ -12,6 +12,7 @@ import { resolveImageUrl } from "@/lib/utils";
 import { AgenciesTable } from "./AgenciesTable";
 import { DiscountCodesTable } from "./DiscountCodesTable";
 import { DiscountCodeFormModal } from "./DiscountCodeFormModal";
+import { SaasUsageDashboard } from "./SaasUsageDashboard";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import Link from "next/link";
 
@@ -53,6 +54,9 @@ export default async function AgenciasPage() {
             </TabsTrigger>
             <TabsTrigger value="cupones" className="data-[state=active]:bg-white data-[state=active]:text-indigo-600 data-[state=active]:shadow-sm">
               <Ticket className="w-4 h-4 mr-2" /> Cupones de Descuento
+            </TabsTrigger>
+            <TabsTrigger value="uso" className="data-[state=active]:bg-white data-[state=active]:text-indigo-600 data-[state=active]:shadow-sm">
+              <Activity className="w-4 h-4 mr-2" /> Salud y Uso SaaS
             </TabsTrigger>
           </TabsList>
           
@@ -186,6 +190,10 @@ export default async function AgenciasPage() {
           </div>
           
           <DiscountCodesTable discountCodes={discountCodes} />
+        </TabsContent>
+
+        <TabsContent value="uso" className="space-y-6 mt-0 border-0 p-0 focus-visible:outline-none">
+          <SaasUsageDashboard />
         </TabsContent>
       </Tabs>
     </div>

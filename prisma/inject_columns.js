@@ -1442,6 +1442,27 @@ async function injectColumns() {
 
       ALTER TABLE "Policy" DROP CONSTRAINT IF EXISTS "Policy_policyNumber_key";
       DROP INDEX IF EXISTS "Policy_policyNumber_key";
+
+      ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "lastLoginAt" TIMESTAMP(3);
+      ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "lastActiveAt" TIMESTAMP(3);
+
+      CREATE TABLE IF NOT EXISTS "ModuleUsageDaily" (
+        "id" TEXT PRIMARY KEY,
+        "agencyId" TEXT NOT NULL,
+        "userId" TEXT NOT NULL,
+        "module" TEXT NOT NULL,
+        "dateStr" TEXT NOT NULL,
+        "hits" INTEGER NOT NULL DEFAULT 1,
+        "lastHitAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        CONSTRAINT "ModuleUsageDaily_agencyId_fkey" FOREIGN KEY ("agencyId") REFERENCES "Agency"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+        CONSTRAINT "ModuleUsageDaily_userId_fkey" FOREIGN KEY ("userId") REFERENCES "User"("id") ON DELETE CASCADE ON UPDATE CASCADE
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS "ModuleUsageDaily_userId_module_dateStr_key"
+        ON "ModuleUsageDaily"("userId", "module", "dateStr");
+      CREATE INDEX IF NOT EXISTS "ModuleUsageDaily_agencyId_dateStr_idx"
+        ON "ModuleUsageDaily"("agencyId", "dateStr");
+      CREATE INDEX IF NOT EXISTS "ModuleUsageDaily_userId_dateStr_idx"
+        ON "ModuleUsageDaily"("userId", "dateStr");
     `);
   } catch (error) {
     console.warn("⚠️  inject_columns: Could not connect to DB or columns may already exist. Continuing build...");

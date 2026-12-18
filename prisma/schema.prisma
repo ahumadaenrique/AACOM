@@ -129,6 +129,7 @@ model Agency {
   project200Proposals   Project200Proposal[]
   policyMovements       PolicyMovement[]
   clientComplianceDocuments ClientComplianceDocument[]
+  moduleUsages          ModuleUsageDaily[]
 
   @@index([referredById])
 }
@@ -243,6 +244,9 @@ model User {
   clientComplianceDocuments ClientComplianceDocument[]
   assignedMailboxes    AgencyMailbox[]           @relation("UserAssignedMailboxes")
   formerEmailForwards  AgencyEmailForward[]      @relation("FormerAgentForwards")
+  lastLoginAt          DateTime?
+  lastActiveAt         DateTime?
+  moduleUsages         ModuleUsageDaily[]
 
   @@index([agencyId])
   @@index([reportsToId])
@@ -1711,4 +1715,20 @@ model ClientComplianceDocument {
   @@index([agencyId])
   @@index([category])
   @@index([uploadedAt])
+}
+
+model ModuleUsageDaily {
+  id        String   @id @default(cuid())
+  agencyId  String
+  userId    String
+  module    String
+  dateStr   String
+  hits      Int      @default(1)
+  lastHitAt DateTime @default(now())
+  agency    Agency   @relation(fields: [agencyId], references: [id], onDelete: Cascade)
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, module, dateStr])
+  @@index([agencyId, dateStr])
+  @@index([userId, dateStr])
 }

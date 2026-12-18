@@ -7,6 +7,7 @@ import { parseAgencyModulesConfig, isPathBlockedByModuleConfig } from "@/lib/age
 import { resolveImageUrl } from "@/lib/utils"
 import PwaInstaller from "@/components/PwaInstaller"
 import { PushNotificationManager } from "@/components/PushNotificationManager"
+import { UsageHeartbeat } from "@/components/UsageHeartbeat"
 import { ForcePasswordChange } from "@/components/ForcePasswordChange"
 import { SubscriptionBlocker } from "@/components/SubscriptionBlocker"
 import TermsModal from "@/components/TermsModal"
@@ -1040,6 +1041,7 @@ export default async function DashboardLayout({
                     {children}
                 </SubscriptionBlocker>
                 <PwaInstaller agencyName={agencyName} />
+                {dbUser && <UsageHeartbeat />}
                 <PushNotificationManager />
                 <QualitySurveyModal />
             </main>

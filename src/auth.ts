@@ -121,6 +121,16 @@ export const { handlers, signIn, signOut, auth } = NextAuth({
                                  }
                              }
 
+                            try {
+                                const now = new Date();
+                                await prisma.user.update({
+                                    where: { id: user.id },
+                                    data: { lastLoginAt: now, lastActiveAt: now }
+                                });
+                            } catch {
+                                // Non-blocking: login timestamp tracking must never block auth
+                            }
+
                             return user;
                         }
                     } catch (error) {
